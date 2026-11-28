@@ -1,0 +1,1394 @@
+# ======================================================================
+# instruction2.txt — Time Freeze, Air-Dial Rewind & Realistic Physics
+#   (Volumetric Explosion, Shallow-Water + Pouring Fluid, Reflective Rain,
+#    Clustered Voronoi Fracture & Verlet Cloth) — Part 1 / 2
+# ======================================================================
+
+@ability: time_physics_sandbox
+@autorun
+@pin: Time & FX
+@desc: Realistic time-freeze & rewind sandbox with hand-reactive volumetric explosion, shallow-water & pouring fluid simulation, reflective rain, clustered Voronoi breaking, and Verlet cloth.
+@match: freeze time | unfreeze | resume time | rewind time | reverse time | explosion | explode | water pour | splash | rain | breakable | voronoi | shatter | cloth | تجميد الزمن | ارجاع الزمن | انفجار | ماء | مطر | كسر | قماش
+@code:
+(function () {
+  const APP = window.APP || (window.APP = {});
+  const THREE = APP.THREE;
+  if (!THREE || !APP.scene) return;
+
+  if (typeof APP._inst2Cleanup === 'function') {
+    try { APP._inst2Cleanup(); } catch (_) {}
+  }
+
+  const scene = APP.scene;
+
+  // ====================================================================
+  // 0. TIME ENGINE STATE & RING-BUFFER SNAPSHOT HISTORY (6s @ 30Hz)
+  // ====================================================================
+  const timeState = {
+    frozen: false,
+    rewinding: false,
+    scale: 1.0,        // 1.0 = live, 0.0 = frozen, -0.5..-2.5 = rewind
+    simTime: 0,
+    dialAnglePrev: null,
+    dialActive: false,
+    rewindSpeed: 1.2,
+    lastRecordAt: 0
+  };
+
+  const MAX_HIST = 180;
+  const historyRing = [];
+  let hudEl = null;
+
+  function setTimeFrozen(val) {
+    const next = !!val;
+    if (timeState.frozen === next && !timeState.rewinding) return timeState.frozen;
+    timeState.frozen = next;
+    timeState.rewinding = false;
+    timeState.scale = next ? 0.0 : 1.0;
+
+    // Freeze / Unfreeze dynamic APP.entities while preserving their velocities & grabability!
+    for (const ent of APP.entities || []) {
+      if (!ent || !ent.physics) continue;
+      if (next) {
+        if (ent.physics.gravity || ent.physics.vel.lengthSq() > 0.0004) {
+          ent._frozenTimeSave = {
+            gravity: !!ent.physics.gravity,
+            vel: ent.physics.vel.clone()
+          };
+          ent.physics.gravity = false;
+          ent.physics.vel.set(0, 0, 0);
+        }
+      } else if (ent._frozenTimeSave) {
+        const sv = ent._frozenTimeSave;
+        delete ent._frozenTimeSave;
+        ent.physics.gravity = sv.gravity;
+        if (ent._movedWhileFrozen) {
+          delete ent._movedWhileFrozen;
+        } else {
+          ent.physics.vel.copy(sv.vel);
+        }
+      }
+    }
+    syncTimeHUD();
+    APP.ui?.toast?.(next ? '⏸ TIME FROZEN — Grab & touch anything!' : '▶ TIME RESUMED — Forces released!', 1800);
+    return timeState.frozen;
+  }
+
+  function setRewindState(active, speed = 1.25) {
+    const on = !!active && historyRing.length > 1;
+    if (on) {
+      timeState.rewinding = true;
+      timeState.rewindSpeed = THREE.MathUtils.clamp(Math.abs(speed), 0.4, 3.0);
+      timeState.scale = -timeState.rewindSpeed;
+    } else if (timeState.rewinding) {
+      timeState.rewinding = false;
+      timeState.scale = timeState.frozen ? 0.0 : 1.0;
+    }
+    syncTimeHUD();
+  }
+
+  // ====================================================================
+  // 1. WRIST HOLOGRAPHIC AIR-DIAL INDICATOR (For Left-Hand Rotation Rewind)
+  // ====================================================================
+  const dialGroup = new THREE.Group();
+  dialGroup.name = 'NXR_TIME_AIR_DIAL';
+  dialGroup.visible = false;
+  const dialOuter = new THREE.Mesh(
+    new THREE.TorusGeometry(0.072, 0.0035, 8, 36),
+    new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.85 })
+  );
+  const dialNeedle = new THREE.Mesh(
+    new THREE.BoxGeometry(0.006, 0.065, 0.006),
+    new THREE.MeshBasicMaterial({ color: 0x00f0b4 })
+  );
+  dialNeedle.position.y = 0.032;
+  const dialNeedlePivot = new THREE.Group();
+  dialNeedlePivot.add(dialNeedle);
+  dialGroup.add(dialOuter, dialNeedlePivot);
+  scene.add(dialGroup);
+
+  // ====================================================================
+  // 2. VOLUMETRIC HOUDINI-STYLE EXPLOSION ENGINE (Black Smoke + Fire + Trails)
+  // ====================================================================
+  function createVolumetricPuffAtlas() {
+    const c = document.createElement('canvas'); c.width = 512; c.height = 512;
+    const ctx = c.getContext('2d');
+    const cells = 2, cell = 256;
+    for (let cy = 0; cy < cells; cy++) {
+      for (let cx = 0; cx < cells; cx++) {
+        const ox = cx * cell, oy = cy * cell;
+        for (let i = 0; i < 42; i++) {
+          const ang = (i / 42) * Math.PI * 2 + cx * 1.3 + cy * 2.1;
+          const dist = Math.pow(Math.random(), 0.7) * 68;
+          const px = ox + 128 + Math.cos(ang) * dist;
+          const py = oy + 128 + Math.sin(ang) * dist;
+          const rad = 26 + Math.random() * 44;
+          const shade = Math.round(145 + Math.random() * 105);
+          const g = ctx.createRadialGradient(px - rad * 0.2, py - rad * 0.25, rad * 0.1, px, py, rad);
+          g.addColorStop(0, `rgba(${shade},${shade},${shade},0.34)`);
+          g.addColorStop(0.55, `rgba(${Math.round(shade * 0.65)},${Math.round(shade * 0.65)},${Math.round(shade * 0.65)},0.18)`);
+          g.addColorStop(1, 'rgba(20,20,20,0)');
+          ctx.fillStyle = g;
+          ctx.beginPath(); ctx.arc(px, py, rad, 0, Math.PI * 2); ctx.fill();
+        }
+      }
+    }
+    const tex = new THREE.CanvasTexture(c);
+    tex.needsUpdate = true;
+    return tex;
+  }
+  const puffAtlasTex = createVolumetricPuffAtlas();
+
+  const MAX_PUFFS = 240;
+  const puffGeo = new THREE.BufferGeometry();
+  const puffPos = new Float32Array(MAX_PUFFS * 3);
+  const puffVel = new Float32Array(MAX_PUFFS * 3);
+  const puffSize = new Float32Array(MAX_PUFFS);
+  const puffTemp = new Float32Array(MAX_PUFFS); // 1.0 = blinding core, 0.45 = orange flame, 0.0 = dense black smoke
+  const puffLife = new Float32Array(MAX_PUFFS);
+  const puffMaxLife = new Float32Array(MAX_PUFFS);
+  const puffTile = new Float32Array(MAX_PUFFS);
+  const puffActive = new Uint8Array(MAX_PUFFS);
+
+  puffGeo.setAttribute('position', new THREE.BufferAttribute(puffPos, 3));
+  puffGeo.setAttribute('aSize', new THREE.BufferAttribute(puffSize, 1));
+  puffGeo.setAttribute('aTemp', new THREE.BufferAttribute(puffTemp, 1));
+  puffGeo.setAttribute('aLife', new THREE.BufferAttribute(puffLife, 1));
+  puffGeo.setAttribute('aTile', new THREE.BufferAttribute(puffTile, 1));
+
+  const puffMat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTex: { value: puffAtlasTex },
+      uPixelRatio: { value: Math.min(2, window.devicePixelRatio || 1) },
+      uLightDir: { value: new THREE.Vector3(0.45, 0.85, 0.35).normalize() }
+    },
+    transparent: true,
+    depthWrite: false,
+    vertexShader: [
+      'attribute float aSize; attribute float aTemp; attribute float aLife; attribute float aTile;',
+      'uniform float uPixelRatio;',
+      'varying float vTemp; varying float vLife; varying float vTile;',
+      'void main(){',
+      '  vTemp = aTemp; vLife = aLife; vTile = aTile;',
+      '  vec4 mv = modelViewMatrix * vec4(position, 1.0);',
+      '  gl_PointSize = clamp((aSize * 380.0 * uPixelRatio) / max(0.25, -mv.z), 0.0, 260.0);',
+      '  gl_Position = projectionMatrix * mv;',
+      '}'
+    ].join('\n'),
+    fragmentShader: [
+      'uniform sampler2D uTex; uniform vec3 uLightDir;',
+      'varying float vTemp; varying float vLife; varying float vTile;',
+      'void main(){',
+      '  if (vLife <= 0.001) discard;',
+      '  vec2 tileOff = vec2(mod(vTile, 2.0), floor(vTile * 0.5)) * 0.5;',
+      '  vec4 tex = texture2D(uTex, tileOff + gl_PointCoord * 0.48 + 0.01);',
+      '  float d = tex.a;',
+      '  if (d < 0.02) discard;',
+      '  vec2 nxy = (gl_PointCoord - 0.5) * 2.0;',
+      '  float nz = sqrt(max(0.01, 1.0 - dot(nxy, nxy)));',
+      '  float ndl = clamp(dot(normalize(vec3(nxy.x, -nxy.y, nz)), uLightDir) * 0.5 + 0.5, 0.12, 1.0);',
+      '  // Dense Charcoal/Black Soot Smoke with directional shading',
+      '  vec3 sootDark = vec3(0.025, 0.025, 0.030);',
+      '  vec3 sootLit = vec3(0.18, 0.17, 0.16) * ndl;',
+      '  vec3 smokeCol = mix(sootDark, sootLit, pow(d, 0.8));',
+      '  // Blackbody Fire Radiation (Deep Red -> Molten Orange -> White Core)',
+      '  vec3 fireCol = mix(vec3(0.85, 0.14, 0.01), vec3(1.0, 0.58, 0.08), smoothstep(0.25, 0.65, vTemp));',
+      '  fireCol = mix(fireCol, vec3(1.5, 1.35, 1.05), smoothstep(0.65, 1.0, vTemp) * d);',
+      '  float fireMask = smoothstep(0.18, 0.52, vTemp);',
+      '  vec3 finalCol = mix(smokeCol, fireCol, fireMask);',
+      '  float fade = smoothstep(0.0, 0.18, vLife) * (1.0 - smoothstep(0.75, 1.0, 1.0 - vLife));',
+      '  float alpha = d * mix(0.88, 0.96, fireMask) * smoothstep(0.0, 0.25, vLife);',
+      '  gl_FragColor = vec4(finalCol, clamp(alpha, 0.0, 0.96));',
+      '}'
+    ].join('\n')
+  });
+
+  const puffPoints = new THREE.Points(puffGeo, puffMat);
+  puffPoints.frustumCulled = false;
+  puffPoints.renderOrder = 10;
+  scene.add(puffPoints);
+
+  const MAX_TRAILS = 28;
+  const trailDebris = Array.from({ length: MAX_TRAILS }, () => ({
+    active: false, pos: new THREE.Vector3(), vel: new THREE.Vector3(), life: 0, emitAcc: 0
+  }));
+  const expLights = []; // { light, age, pos }
+  const shockRings = []; // { mesh, age }
+  let nextPuffSlot = 0;
+
+  function emitVolumetricPuff(x, y, z, vx, vy, vz, size, temp, maxLife) {
+    const i = nextPuffSlot;
+    nextPuffSlot = (nextPuffSlot + 1) % MAX_PUFFS;
+    puffActive[i] = 1;
+    puffPos[i * 3] = x; puffPos[i * 3 + 1] = y; puffPos[i * 3 + 2] = z;
+    puffVel[i * 3] = vx; puffVel[i * 3 + 1] = vy; puffVel[i * 3 + 2] = vz;
+    puffSize[i] = size;
+    puffTemp[i] = temp;
+    puffLife[i] = 1.0;
+    puffMaxLife[i] = maxLife;
+    puffTile[i] = Math.floor(Math.random() * 4);
+  }
+
+  function spawnExplosion(originPos, power = 1.0) {
+    const pos = originPos ? originPos.clone() : (APP.getSpawnPosition ? APP.getSpawnPosition(1.35, true) : new THREE.Vector3(0, 0.15, -1.35));
+    if (pos.y < 0.12) pos.y = 0.12;
+
+    // 1. Dense Fireball Core + Rolling Black Soot Mantle
+    for (let i = 0; i < 64; i++) {
+      const th = Math.random() * Math.PI * 2, ph = Math.acos(2 * Math.random() - 1);
+      const isFireCore = i < 34;
+      const spd = (isFireCore ? (1.2 + Math.random() * 2.4) : (0.5 + Math.random() * 1.8)) * power;
+      const dx = Math.sin(ph) * Math.cos(th), dy = Math.abs(Math.cos(ph)) * 0.85 + 0.15, dz = Math.sin(ph) * Math.sin(th);
+      emitVolumetricPuff(
+        pos.x + dx * 0.08, pos.y + dy * 0.08, pos.z + dz * 0.08,
+        dx * spd, dy * spd * 1.15, dz * spd,
+        isFireCore ? (0.34 + Math.random() * 0.24) : (0.48 + Math.random() * 0.36),
+        isFireCore ? (0.75 + Math.random() * 0.25) : (0.04 + Math.random() * 0.18),
+        isFireCore ? (2.2 + Math.random() * 1.4) : (4.2 + Math.random() * 2.4)
+      );
+    }
+
+    // 2. Ballistic Burning Smoke-Trail Streaks
+    let spawned = 0;
+    for (const d of trailDebris) {
+      if (!d.active && spawned < 18) {
+        d.active = true;
+        d.pos.copy(pos);
+        const a = Math.random() * Math.PI * 2, elev = 0.35 + Math.random() * 1.05;
+        const spd = (2.6 + Math.random() * 3.4) * power;
+        d.vel.set(Math.cos(a) * Math.cos(elev) * spd, Math.sin(elev) * spd, Math.sin(a) * Math.cos(elev) * spd);
+        d.life = 1.8 + Math.random() * 1.1;
+        d.emitAcc = 0;
+        spawned++;
+      }
+    }
+
+    // 3. Ground Shockwave Dust Ring + Dynamic Flash Light
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(0.08, 0.24, 36),
+      new THREE.MeshBasicMaterial({ color: 0xffa040, transparent: true, opacity: 0.72, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false })
+    );
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.set(pos.x, 0.025, pos.z);
+    scene.add(ring);
+    shockRings.push({ mesh: ring, age: 0 });
+
+    const light = new THREE.PointLight(0xff7a1a, 10.0 * power, 9.0);
+    light.position.copy(pos).add(new THREE.Vector3(0, 0.25, 0));
+    scene.add(light);
+    expLights.push({ light, age: 0 });
+
+    // Apply physical blast impulse to nearby dynamic entities
+    for (const ent of APP.entities || []) {
+      if (!ent || !ent.physics?.enabled || ent.isHeld) continue;
+      const delta = ent.group.position.clone().sub(pos);
+      const dist = delta.length();
+      if (dist < 2.5 && dist > 0.05) {
+        ent.physics.gravity = true;
+        ent.physics.vel.addScaledVector(delta.normalize(), (2.5 - dist) * 2.2 * power);
+        ent.physics.vel.y += 1.2 * power;
+      }
+    }
+    return { ok: true, message: 'Triggered volumetric Houdini-style explosion!' };
+  }
+
+  const prevHandPos = new Map();
+  const tmpHandVel = new THREE.Vector3(), tmpPuffDelta = new THREE.Vector3();
+
+  function stepExplosion(dtEff, handPts) {
+    const absDt = Math.abs(dtEff);
+
+    // Real Hand Interaction (Works BOTH Live AND While Frozen!)
+    for (const hp of handPts) {
+      const hSpd = hp.vel.length();
+      for (let i = 0; i < MAX_PUFFS; i++) {
+        if (!puffActive[i] || puffLife[i] <= 0.02) continue;
+        const dx = puffPos[i * 3] - hp.pos.x, dy = puffPos[i * 3 + 1] - hp.pos.y, dz = puffPos[i * 3 + 2] - hp.pos.z;
+        const rad = puffSize[i] * 0.48 + 0.14;
+        const dSq = dx * dx + dy * dy + dz * dz;
+        if (dSq < rad * rad) {
+          const d = Math.max(0.02, Math.sqrt(dSq));
+          const push = (1 - d / rad) * 0.45;
+          // Swirl + curl displacement around moving hand
+          puffPos[i * 3] += (dx / d) * push * 0.12 + hp.vel.x * 0.018;
+          puffPos[i * 3 + 1] += (dy / d) * push * 0.12 + hp.vel.y * 0.018;
+          puffPos[i * 3 + 2] += (dz / d) * push * 0.12 + hp.vel.z * 0.018;
+          puffVel[i * 3] += hp.vel.x * push * 0.45;
+          puffVel[i * 3 + 1] += hp.vel.y * push * 0.45 + 0.05;
+          puffVel[i * 3 + 2] += hp.vel.z * push * 0.45;
+        }
+      }
+      // Moving hand inside smoke/fire spawns wispy trailing hand-wake smoke!
+      if (hSpd > 0.35 && Math.random() < 0.45) {
+        let nearFireOrSmoke = false;
+        for (let i = 0; i < MAX_PUFFS; i += 3) {
+          if (puffActive[i] && Math.hypot(puffPos[i * 3] - hp.pos.x, puffPos[i * 3 + 1] - hp.pos.y, puffPos[i * 3 + 2] - hp.pos.z) < 0.42) {
+            nearFireOrSmoke = true; break;
+          }
+        }
+        if (nearFireOrSmoke) {
+          emitVolumetricPuff(
+            hp.pos.x + (Math.random() - 0.5) * 0.04, hp.pos.y + (Math.random() - 0.5) * 0.04, hp.pos.z + (Math.random() - 0.5) * 0.04,
+            hp.vel.x * 0.25, hp.vel.y * 0.25 + 0.18, hp.vel.z * 0.25,
+            0.16 + Math.random() * 0.12, 0.05, 2.2
+          );
+        }
+      }
+    }
+
+    if (dtEff === 0) {
+      puffGeo.attributes.position.needsUpdate = true;
+      puffGeo.attributes.aSize.needsUpdate = true;
+      puffGeo.attributes.aTemp.needsUpdate = true;
+      puffGeo.attributes.aLife.needsUpdate = true;
+      return;
+    }
+
+    // Advance Puffs Forward
+    if (dtEff > 0) {
+      for (let i = 0; i < MAX_PUFFS; i++) {
+        if (!puffActive[i]) continue;
+        puffLife[i] -= dtEff / Math.max(0.4, puffMaxLife[i]);
+        if (puffLife[i] <= 0) { puffActive[i] = 0; puffLife[i] = 0; continue; }
+
+        // Thermal buoyancy + curl turbulence + air drag
+        const temp = puffTemp[i];
+        puffVel[i * 3 + 1] += (0.35 + temp * 1.45) * dtEff;
+        puffVel[i * 3] += Math.sin(timeState.simTime * 3.1 + puffPos[i * 3 + 1] * 4.0) * 0.35 * dtEff;
+        puffVel[i * 3 + 2] += Math.cos(timeState.simTime * 2.7 + puffPos[i * 3] * 4.0) * 0.35 * dtEff;
+        const drag = Math.exp(-1.15 * dtEff);
+        puffVel[i * 3] *= drag; puffVel[i * 3 + 1] *= drag; puffVel[i * 3 + 2] *= drag;
+
+        puffPos[i * 3] += puffVel[i * 3] * dtEff;
+        puffPos[i * 3 + 1] += puffVel[i * 3 + 1] * dtEff;
+        puffPos[i * 3 + 2] += puffVel[i * 3 + 2] * dtEff;
+        if (puffPos[i * 3 + 1] < puffSize[i] * 0.25) {
+          puffPos[i * 3 + 1] = puffSize[i] * 0.25;
+          puffVel[i * 3 + 1] = Math.abs(puffVel[i * 3 + 1]) * 0.2;
+        }
+        puffSize[i] = Math.min(1.65, puffSize[i] + dtEff * 0.28);
+        puffTemp[i] = Math.max(0.0, temp - dtEff * 0.52); // Cools naturally into pitch-black soot smoke!
+      }
+
+      for (const d of trailDebris) {
+        if (!d.active) continue;
+        d.life -= dtEff;
+        if (d.life <= 0) { d.active = false; continue; }
+        d.vel.y -= 6.8 * dtEff;
+        d.vel.multiplyScalar(Math.exp(-0.65 * dtEff));
+        d.pos.addScaledVector(d.vel, dtEff);
+        if (d.pos.y < 0.02) { d.pos.y = 0.02; d.vel.y *= -0.35; d.vel.x *= 0.7; d.vel.z *= 0.7; }
+        d.emitAcc += dtEff;
+        if (d.emitAcc > 0.028) {
+          d.emitAcc = 0;
+          emitVolumetricPuff(d.pos.x, d.pos.y, d.pos.z, d.vel.x * 0.08, 0.25, d.vel.z * 0.08, 0.16 + Math.random() * 0.10, d.life > 1.2 ? 0.55 : 0.06, 2.4);
+        }
+      }
+    }
+
+    for (let i = shockRings.length - 1; i >= 0; i--) {
+      const sr = shockRings[i];
+      sr.age += absDt * (dtEff > 0 ? 1 : -1);
+      const sc = 1.0 + Math.max(0, sr.age) * 18.0;
+      sr.mesh.scale.setScalar(sc);
+      sr.mesh.material.opacity = Math.max(0, 0.72 * (1 - sr.age / 0.55));
+      if (sr.age > 0.55 || sr.age < 0) { scene.remove(sr.mesh); sr.mesh.geometry.dispose(); sr.mesh.material.dispose(); shockRings.splice(i, 1); }
+    }
+    for (let i = expLights.length - 1; i >= 0; i--) {
+      const el = expLights[i];
+      el.age += absDt * (dtEff > 0 ? 1 : -1);
+      el.light.intensity = Math.max(0, 10.0 * Math.exp(-el.age * 3.8));
+      if (el.age > 1.6 || el.age < 0) { scene.remove(el.light); expLights.splice(i, 1); }
+    }
+
+    puffGeo.attributes.position.needsUpdate = true;
+    puffGeo.attributes.aSize.needsUpdate = true;
+    puffGeo.attributes.aTemp.needsUpdate = true;
+    puffGeo.attributes.aLife.needsUpdate = true;
+    puffGeo.attributes.aTile.needsUpdate = true;
+  }
+// ====================================================================
+  // 3. REALISTIC WATER ENGINE (2D Shallow-Water Waves + Coherent Pour +
+  //    Micro-Droplets + Environment-Reflective Teardrop Rain) — Part 2 / 2
+  // ====================================================================
+  const WATER_N = 96;
+  const WATER_SIZE = 3.8;
+  const waterH = new Float32Array(WATER_N * WATER_N);
+  const waterV = new Float32Array(WATER_N * WATER_N);
+  const waterGeo = new THREE.PlaneGeometry(WATER_SIZE, WATER_SIZE, WATER_N - 1, WATER_N - 1);
+  waterGeo.rotateX(-Math.PI / 2);
+
+  const waterMat = new THREE.MeshPhysicalMaterial({
+    color: 0x0e4d6d,
+    roughness: 0.035,
+    metalness: 0.06,
+    transmission: 0.88,
+    ior: 1.333,
+    thickness: 0.35,
+    transparent: true,
+    opacity: 0.88,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.03,
+    envMap: APP.cubeRenderTarget?.texture || APP.roomEnvTexture || null,
+    envMapIntensity: 1.9,
+    side: THREE.DoubleSide
+  });
+  const waterBasinMesh = new THREE.Mesh(waterGeo, waterMat);
+  waterBasinMesh.name = 'NXR_SHALLOW_WATER_SURFACE';
+  waterBasinMesh.position.set(0, 0.018, -1.1);
+  waterBasinMesh.visible = false;
+  scene.add(waterBasinMesh);
+
+  let waterVisible = false;
+  let pourActive = false;
+  let pourTimer = 0;
+  const pourSource = new THREE.Vector3(0, 1.35, -1.1);
+
+  // Coherent Fluid Ribbon Stream Mesh (Pouring Water)
+  const streamMesh = new THREE.Mesh(new THREE.BufferGeometry(), waterMat);
+  streamMesh.visible = false;
+  streamMesh.frustumCulled = false;
+  scene.add(streamMesh);
+
+  // Fine Micro-Droplets (Splash & Spread Droplets — small elongated drops, NEVER big spheres!)
+  const MAX_DROPS = 900;
+  const dropGeo = new THREE.SphereGeometry(0.0085, 8, 6);
+  dropGeo.scale(0.85, 1.85, 0.85);
+  const dropInst = new THREE.InstancedMesh(dropGeo, waterMat, MAX_DROPS);
+  dropInst.frustumCulled = false;
+  dropInst.count = MAX_DROPS;
+  scene.add(dropInst);
+
+  const dropPos = new Float32Array(MAX_DROPS * 3);
+  const dropVel = new Float32Array(MAX_DROPS * 3);
+  const dropLife = new Float32Array(MAX_DROPS);
+  const dropMode = new Uint8Array(MAX_DROPS); // 0=inactive, 1=splash, 2=rain
+  let nextDropSlot = 0;
+  let rainActive = false;
+  const dummyM = new THREE.Object3D();
+
+  // Initialize hidden drops
+  for (let i = 0; i < MAX_DROPS; i++) {
+    dummyM.position.set(0, -50, 0); dummyM.scale.setScalar(0.001); dummyM.updateMatrix();
+    dropInst.setMatrixAt(i, dummyM.matrix);
+  }
+  dropInst.instanceMatrix.needsUpdate = true;
+
+  function emitFluidDrop(x, y, z, vx, vy, vz, isRain = false) {
+    const i = nextDropSlot;
+    nextDropSlot = (nextDropSlot + 1) % MAX_DROPS;
+    dropMode[i] = isRain ? 2 : 1;
+    dropLife[i] = isRain ? 1.8 : (1.1 + Math.random() * 0.9);
+    dropPos[i * 3] = x; dropPos[i * 3 + 1] = y; dropPos[i * 3 + 2] = z;
+    dropVel[i * 3] = vx; dropVel[i * 3 + 1] = vy; dropVel[i * 3 + 2] = vz;
+  }
+
+  function injectWaveImpulse(worldX, worldZ, strength = 0.045, radiusCells = 3) {
+    if (!waterVisible) return;
+    const lx = worldX - waterBasinMesh.position.x + WATER_SIZE * 0.5;
+    const lz = worldZ - waterBasinMesh.position.z + WATER_SIZE * 0.5;
+    const gx = Math.round((lx / WATER_SIZE) * (WATER_N - 1));
+    const gz = Math.round((lz / WATER_SIZE) * (WATER_N - 1));
+    if (gx < 1 || gx >= WATER_N - 1 || gz < 1 || gz >= WATER_N - 1) return;
+    for (let dz = -radiusCells; dz <= radiusCells; dz++) {
+      for (let dx = -radiusCells; dx <= radiusCells; dx++) {
+        const ix = gx + dx, iz = gz + dz;
+        if (ix < 1 || ix >= WATER_N - 1 || iz < 1 || iz >= WATER_N - 1) continue;
+        const dist = Math.hypot(dx, dz);
+        if (dist <= radiusCells) {
+          waterV[iz * WATER_N + ix] += strength * (1 - dist / (radiusCells + 0.5));
+        }
+      }
+    }
+  }
+
+  function activateWaterBasinAt(worldPos) {
+    waterVisible = true;
+    waterBasinMesh.visible = true;
+    if (worldPos) waterBasinMesh.position.set(worldPos.x, 0.018, worldPos.z);
+  }
+
+  function spawnWaterPour(originPos) {
+    const base = originPos ? originPos.clone() : (APP.getSpawnPosition ? APP.getSpawnPosition(1.1, true) : new THREE.Vector3(0, 0, -1.1));
+    activateWaterBasinAt(base);
+    pourSource.set(base.x, 1.38, base.z);
+    pourActive = true;
+    pourTimer = 14.0;
+    return { ok: true, message: 'Pouring realistic fluid into shallow-water basin — touch stream or ripples!' };
+  }
+
+  function spawnWaterSplash(originPos) {
+    const base = originPos ? originPos.clone() : (APP.getSpawnPosition ? APP.getSpawnPosition(1.1, true) : new THREE.Vector3(0, 0, -1.1));
+    activateWaterBasinAt(base);
+    injectWaveImpulse(base.x, base.z, -0.35, 6);
+    for (let i = 0; i < 140; i++) {
+      const a = Math.random() * Math.PI * 2, sp = 0.6 + Math.random() * 1.9;
+      emitFluidDrop(base.x + Math.cos(a) * 0.06, 0.05, base.z + Math.sin(a) * 0.06, Math.cos(a) * sp, 1.2 + Math.random() * 2.1, Math.sin(a) * sp, false);
+    }
+    return { ok: true, message: 'Triggered realistic water splash!' };
+  }
+
+  function setRainEnabled(val) {
+    rainActive = typeof val === 'boolean' ? val : !rainActive;
+    if (rainActive) {
+      const hp = APP.headPos || new THREE.Vector3(0, 1.5, 0);
+      activateWaterBasinAt(new THREE.Vector3(hp.x, 0.018, hp.z - 0.8));
+    }
+    return { ok: true, rain: rainActive, message: 'Reflective Rain: ' + (rainActive ? 'ON' : 'OFF') };
+  }
+
+  function stepFluidAndRain(dtEff, handPts) {
+    // 1. Hand interaction with Water Basin & Pouring Stream (Works LIVE & FROZEN!)
+    let streamCutY = 0.015;
+    let streamDeflectHand = null;
+
+    for (const hp of handPts) {
+      // Touching shallow-water surface creates real waves + splashing micro-drops
+      if (waterVisible && hp.pos.y < 0.14) {
+        const impulse = Math.min(0.28, (0.04 + hp.vel.length() * 0.09)) * (dtEff === 0 ? 0.35 : 1.0);
+        injectWaveImpulse(hp.pos.x, hp.pos.z, -impulse, 4);
+        if (hp.vel.length() > 0.35 || dtEff === 0) {
+          for (let k = 0; k < 4; k++) {
+            const a = Math.random() * Math.PI * 2;
+            emitFluidDrop(hp.pos.x, 0.04, hp.pos.z, Math.cos(a) * 0.9 + hp.vel.x * 0.3, 0.8 + Math.random() * 1.0, Math.sin(a) * 0.9 + hp.vel.z * 0.3, false);
+          }
+        }
+      }
+
+      // Touching pouring water stream breaks & spreads it radially!
+      if (pourActive && Math.hypot(hp.pos.x - pourSource.x, hp.pos.z - pourSource.z) < 0.14 && hp.pos.y > 0.04 && hp.pos.y < pourSource.y) {
+        if (hp.pos.y > streamCutY) { streamCutY = hp.pos.y; streamDeflectHand = hp; }
+      }
+    }
+
+    // Update Coherent Pouring Water Ribbon
+    if (pourActive) {
+      streamMesh.visible = true;
+      if (dtEff > 0) {
+        pourTimer -= dtEff;
+        if (pourTimer <= 0) pourActive = false;
+      }
+      const pts = [];
+      for (let s = 0; s <= 10; s++) {
+        const t = s / 10;
+        const y = THREE.MathUtils.lerp(pourSource.y, streamCutY, t);
+        const wobble = Math.sin(timeState.simTime * 14 + t * 8) * 0.008;
+        pts.push(new THREE.Vector3(pourSource.x + wobble, y, pourSource.z + Math.cos(timeState.simTime * 12 + t * 7) * 0.008));
+      }
+      const newStreamGeo = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 14, 0.018, 10, false);
+      streamMesh.geometry.dispose();
+      streamMesh.geometry = newStreamGeo;
+
+      if (streamDeflectHand && (dtEff > 0 || streamDeflectHand.vel.length() > 0.05)) {
+        for (let k = 0; k < 6; k++) {
+          const a = Math.random() * Math.PI * 2, sp = 0.7 + Math.random() * 1.1;
+          emitFluidDrop(streamDeflectHand.pos.x, streamDeflectHand.pos.y, streamDeflectHand.pos.z, Math.cos(a) * sp, 0.25 + Math.random() * 0.5, Math.sin(a) * sp, false);
+        }
+      } else if (dtEff > 0) {
+        injectWaveImpulse(pourSource.x, pourSource.z, -0.055, 2);
+        if (Math.random() < 0.65) {
+          const a = Math.random() * Math.PI * 2;
+          emitFluidDrop(pourSource.x, 0.04, pourSource.z, Math.cos(a) * 0.45, 0.45 + Math.random() * 0.5, Math.sin(a) * 0.45, false);
+        }
+      }
+    } else {
+      streamMesh.visible = false;
+    }
+
+    // Spawn Reflective Rain Drops
+    if (rainActive && dtEff > 0) {
+      const bx = waterBasinMesh.position.x, bz = waterBasinMesh.position.z;
+      for (let r = 0; r < 14; r++) {
+        emitFluidDrop(bx + (Math.random() - 0.5) * 3.4, 2.6 + Math.random() * 0.6, bz + (Math.random() - 0.5) * 3.4, (Math.random() - 0.5) * 0.12, -(3.4 + Math.random() * 1.1), (Math.random() - 0.5) * 0.12, true);
+      }
+    }
+
+    // Step Micro-Droplets + Hand Spread Collision
+    for (let i = 0; i < MAX_DROPS; i++) {
+      if (dropMode[i] === 0) {
+        dummyM.position.set(0, -50, 0); dummyM.scale.setScalar(0.001); dummyM.updateMatrix();
+        dropInst.setMatrixAt(i, dummyM.matrix);
+        continue;
+      }
+
+      const px = dropPos[i * 3], py = dropPos[i * 3 + 1], pz = dropPos[i * 3 + 2];
+      // Hand Collision -> spreads droplets radially off hand!
+      for (const hp of handPts) {
+        const dx = px - hp.pos.x, dy = py - hp.pos.y, dz = pz - hp.pos.z;
+        const dSq = dx * dx + dy * dy + dz * dz;
+        if (dSq < 0.014) {
+          const d = Math.max(0.01, Math.sqrt(dSq));
+          const spreadSpd = 1.1 + hp.vel.length() * 0.55;
+          dropPos[i * 3] = hp.pos.x + (dx / d) * 0.125;
+          dropPos[i * 3 + 1] = hp.pos.y + (dy / d) * 0.125;
+          dropPos[i * 3 + 2] = hp.pos.z + (dz / d) * 0.125;
+          dropVel[i * 3] = (dx / d) * spreadSpd + hp.vel.x * 0.4;
+          dropVel[i * 3 + 1] = Math.abs(dy / d) * 0.5 + 0.35;
+          dropVel[i * 3 + 2] = (dz / d) * spreadSpd + hp.vel.z * 0.4;
+          dropMode[i] = 1;
+        }
+      }
+
+      if (dtEff > 0) {
+        dropLife[i] -= dtEff;
+        if (dropLife[i] <= 0) { dropMode[i] = 0; continue; }
+        dropVel[i * 3 + 1] -= 9.2 * dtEff;
+        dropPos[i * 3] += dropVel[i * 3] * dtEff;
+        dropPos[i * 3 + 1] += dropVel[i * 3 + 1] * dtEff;
+        dropPos[i * 3 + 2] += dropVel[i * 3 + 2] * dtEff;
+
+        if (dropPos[i * 3 + 1] <= 0.02) {
+          injectWaveImpulse(dropPos[i * 3], dropPos[i * 3 + 2], dropMode[i] === 2 ? -0.025 : -0.045, 2);
+          dropMode[i] = 0;
+          continue;
+        }
+      }
+
+      dummyM.position.set(dropPos[i * 3], dropPos[i * 3 + 1], dropPos[i * 3 + 2]);
+      const spd = Math.hypot(dropVel[i * 3], dropVel[i * 3 + 1], dropVel[i * 3 + 2]);
+      if (spd > 0.1) {
+        tmpPuffDelta.set(dropVel[i * 3], dropVel[i * 3 + 1], dropVel[i * 3 + 2]).normalize();
+        dummyM.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), tmpPuffDelta);
+      } else dummyM.quaternion.identity();
+      // Rain: sleek aerodynamic drop (in between sphere & line!); Splash: fine droplet
+      const stretch = dropMode[i] === 2 ? 1.85 : Math.min(1.5, 0.8 + spd * 0.12);
+      dummyM.scale.set(dropMode[i] === 2 ? 0.65 : 0.85, stretch, dropMode[i] === 2 ? 0.65 : 0.85);
+      dummyM.updateMatrix();
+      dropInst.setMatrixAt(i, dummyM.matrix);
+    }
+    dropInst.instanceMatrix.needsUpdate = true;
+
+    // Step 2D Shallow-Water Wave PDE
+    if (waterVisible && dtEff > 0) {
+      const subStep = Math.min(0.016, dtEff);
+      const c2 = 42.0, damp = 0.985;
+      for (let z = 1; z < WATER_N - 1; z++) {
+        for (let x = 1; x < WATER_N - 1; x++) {
+          const i = z * WATER_N + x;
+          const lap = (waterH[i - 1] + waterH[i + 1] + waterH[i - WATER_N] + waterH[i + WATER_N]) * 0.25 - waterH[i];
+          waterV[i] = (waterV[i] + lap * c2 * subStep) * damp;
+        }
+      }
+      const pAttr = waterGeo.attributes.position;
+      for (let i = 0; i < WATER_N * WATER_N; i++) {
+        waterH[i] = THREE.MathUtils.clamp(waterH[i] + waterV[i] * subStep, -0.09, 0.09);
+        pAttr.setY(i, waterH[i]);
+      }
+      pAttr.needsUpdate = true;
+      waterGeo.computeVertexNormals();
+    }
+  }
+
+  // ====================================================================
+  // 4. CLUSTERED VORONOI BREAKING ENGINE (Watertight Random 3D Shards)
+  // ====================================================================
+  const voronoiGroups = []; // Track intact + shattered clusters for Time Freeze & Rewind!
+  const activeDustMotes = []; // { pts, vel, age }
+
+  function clipConvexPolyhedron(faces, planeN, planeD) {
+    // Sutherland-Hodgman 3D half-space clipper for watertight irregular Voronoi cells!
+    const outFaces = [];
+    const capVerts = [];
+    const EPS = 1e-5;
+    for (const poly of faces) {
+      const dists = poly.map((v) => planeN.dot(v) - planeD);
+      const newPoly = [];
+      for (let i = 0; i < poly.length; i++) {
+        const j = (i + 1) % poly.length;
+        const a = poly[i], b = poly[j], da = dists[i], db = dists[j];
+        if (da <= EPS) newPoly.push(a.clone());
+        if ((da < -EPS && db > EPS) || (da > EPS && db < -EPS)) {
+          const t = da / (da - db);
+          const inter = a.clone().lerp(b, t);
+          newPoly.push(inter);
+          capVerts.push(inter.clone());
+        }
+      }
+      if (newPoly.length >= 3) outFaces.push(newPoly);
+    }
+    if (capVerts.length >= 3) {
+      const center = capVerts.reduce((acc, v) => acc.add(v), new THREE.Vector3()).divideScalar(capVerts.length);
+      const u = new THREE.Vector3().subVectors(capVerts[0], center).normalize();
+      const vAxis = new THREE.Vector3().crossVectors(planeN, u).normalize();
+      capVerts.sort((a, b) => {
+        const da = new THREE.Vector3().subVectors(a, center), db = new THREE.Vector3().subVectors(b, center);
+        return Math.atan2(da.dot(vAxis), da.dot(u)) - Math.atan2(db.dot(vAxis), db.dot(u));
+      });
+      const unique = [capVerts[0]];
+      for (let i = 1; i < capVerts.length; i++) if (capVerts[i].distanceTo(unique[unique.length - 1]) > 1e-4) unique.push(capVerts[i]);
+      if (unique.length >= 3) outFaces.push(unique);
+    }
+    return outFaces;
+  }
+
+  function makeBoxFaces(hx, hy, hz) {
+    const v = [
+      new THREE.Vector3(-hx, -hy, -hz), new THREE.Vector3(hx, -hy, -hz),
+      new THREE.Vector3(hx, hy, -hz), new THREE.Vector3(-hx, hy, -hz),
+      new THREE.Vector3(-hx, -hy, hz), new THREE.Vector3(hx, -hy, hz),
+      new THREE.Vector3(hx, hy, hz), new THREE.Vector3(-hx, hy, hz)
+    ];
+    return [
+      [v[3], v[2], v[1], v[0]], [v[4], v[5], v[6], v[7]],
+      [v[0], v[1], v[5], v[4]], [v[2], v[3], v[7], v[6]],
+      [v[0], v[4], v[7], v[3]], [v[1], v[2], v[6], v[5]]
+    ];
+  }
+
+  function facesToBufferGeometry(faces) {
+    const pos = [];
+    for (const poly of faces) {
+      for (let i = 1; i < poly.length - 1; i++) {
+        pos.push(poly[0].x, poly[0].y, poly[0].z, poly[i].x, poly[i].y, poly[i].z, poly[i + 1].x, poly[i + 1].y, poly[i + 1].z);
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.computeVertexNormals();
+    geo.computeBoundingBox();
+    const center = new THREE.Vector3();
+    geo.boundingBox.getCenter(center);
+    geo.translate(-center.x, -center.y, -center.z);
+    return { geo, center };
+  }
+
+  function buildVoronoiShardsForBox(sizeVec, localImpact, forceDir, style = 'glass') {
+    const hx = sizeVec.x * 0.5, hy = sizeVec.y * 0.5, hz = sizeVec.z * 0.5;
+    const seeds = [];
+    const SEED_COUNT = 26;
+    for (let i = 0; i < SEED_COUNT; i++) {
+      // Cluster smaller shards densely near impact point, larger irregular chunks away from impact!
+      const isClustered = i < 16;
+      const sx = isClustered
+        ? THREE.MathUtils.clamp(localImpact.x + (Math.random() - 0.5) * sizeVec.x * 0.55, -hx * 0.95, hx * 0.95)
+        : (Math.random() - 0.5) * sizeVec.x * 0.96;
+      const sy = isClustered
+        ? THREE.MathUtils.clamp(localImpact.y + (Math.random() - 0.5) * sizeVec.y * 0.55, -hy * 0.95, hy * 0.95)
+        : (Math.random() - 0.5) * sizeVec.y * 0.96;
+      const sz = isClustered
+        ? THREE.MathUtils.clamp(localImpact.z + (Math.random() - 0.5) * sizeVec.z * 0.55, -hz * 0.95, hz * 0.95)
+        : (Math.random() - 0.5) * sizeVec.z * 0.96;
+      seeds.push(new THREE.Vector3(sx, sy, sz));
+    }
+
+    const mat = style === 'glass'
+      ? new THREE.MeshPhysicalMaterial({ color: 0xbae6fd, transmission: 0.88, roughness: 0.08, ior: 1.52, thickness: 0.04, envMap: APP.roomEnvTexture, transparent: true, opacity: 0.88 })
+      : new THREE.MeshStandardMaterial({ color: 0x78716c, roughness: 0.86, metalness: 0.08 });
+
+    const shards = [];
+    const baseFaces = makeBoxFaces(hx, hy, hz);
+    for (let i = 0; i < seeds.length; i++) {
+      let cellFaces = baseFaces.map((f) => f.map((p) => p.clone()));
+      const si = seeds[i];
+      for (let j = 0; j < seeds.length; j++) {
+        if (i === j) continue;
+        const sj = seeds[j];
+        const mid = si.clone().add(sj).multiplyScalar(0.5);
+        const n = sj.clone().sub(si).normalize();
+        const d = n.dot(mid);
+        cellFaces = clipConvexPolyhedron(cellFaces, n, d);
+        if (!cellFaces.length) break;
+      }
+      if (!cellFaces.length) continue;
+      const { geo, center } = facesToBufferGeometry(cellFaces);
+      const mesh = new THREE.Mesh(geo, mat);
+      const distImpact = center.distanceTo(localImpact);
+      const falloff = Math.max(0.08, 1.0 - distImpact / Math.max(0.25, sizeVec.length() * 0.7));
+      // Smooth directional break along applied force (NO fake bomb blast!)
+      const initVel = forceDir.clone().multiplyScalar(0.85 * falloff + Math.random() * 0.35);
+      initVel.y -= 0.15;
+      shards.push({
+        mesh,
+        restLocal: center.clone(),
+        vel: initVel,
+        angVel: new THREE.Vector3((Math.random() - 0.5) * 3.5, (Math.random() - 0.5) * 3.5, (Math.random() - 0.5) * 3.5).multiplyScalar(falloff),
+        ent: null
+      });
+    }
+    return shards;
+  }
+
+  function spawnBreakableTarget(style = 'glass') {
+    const isGlass = style === 'glass';
+    const size = isGlass ? new THREE.Vector3(0.68, 0.78, 0.045) : new THREE.Vector3(0.36, 0.56, 0.36);
+    const grp = new THREE.Group();
+    grp.name = isGlass ? 'Tempered_Glass_Panel' : 'Voronoi_Stone_Block';
+    const mat = isGlass
+      ? new THREE.MeshPhysicalMaterial({ color: 0xbae6fd, transmission: 0.90, roughness: 0.06, ior: 1.52, thickness: 0.04, envMap: APP.roomEnvTexture, transparent: true, opacity: 0.88 })
+      : new THREE.MeshStandardMaterial({ color: 0x78716c, roughness: 0.85, metalness: 0.08 });
+    const wholeMesh = new THREE.Mesh(new THREE.BoxGeometry(size.x, size.y, size.z), mat);
+    wholeMesh.position.y = size.y * 0.5;
+    grp.add(wholeMesh);
+
+    const spawnPos = APP.getSpawnPosition ? APP.getSpawnPosition(1.15, true) : new THREE.Vector3(0, 0, -1.15);
+    grp.position.copy(spawnPos);
+    const { hp } = getHeadPose();
+    grp.lookAt(hp.x, grp.position.y, hp.z);
+
+    const record = {
+      id: 'vor_' + Date.now().toString(36),
+      wholeEnt: null,
+      wholeMesh,
+      size,
+      style,
+      broken: false,
+      brokenAtSimTime: -1,
+      shards: []
+    };
+
+    const ent = APP.registerEntity(grp, {
+      name: isGlass ? 'Breakable Glass Pane' : 'Breakable Stone Block',
+      category: 'breakable',
+      grabbable: true,
+      holdable: false,
+      physics: { enabled: true, gravity: false }
+    });
+    record.wholeEnt = ent;
+    wholeMesh.userData.onPoke = (hit) => {
+      const pt = hit?.point || grp.position.clone().add(new THREE.Vector3(0, size.y * 0.5, 0));
+      const { hf } = getHeadPose();
+      shatterVoronoiRecord(record, pt, hf.clone().normalize());
+    };
+    APP.pokeTargets?.add(wholeMesh);
+    voronoiGroups.push(record);
+    APP.visual?.applyDissolveShader?.(grp, 'materialize');
+    return { ok: true, id: ent.id, message: `Spawned ${ent.name}. Strike, poke, or say "shatter" to break cleanly!` };
+  }
+
+  function shatterVoronoiRecord(rec, worldImpactPt, forceDir) {
+    if (!rec || rec.broken || !rec.wholeEnt?.group?.parent) return { ok: false };
+    const parentGrp = rec.wholeEnt.group;
+    parentGrp.updateMatrixWorld(true);
+    const localImpact = parentGrp.worldToLocal(worldImpactPt.clone());
+    localImpact.y -= rec.size.y * 0.5;
+
+    rec.broken = true;
+    rec.brokenAtSimTime = timeState.simTime;
+    rec.wholeMesh.visible = false;
+
+    const shards = buildVoronoiShardsForBox(rec.size, localImpact, forceDir || new THREE.Vector3(0, 0, -1), rec.style);
+    rec.shards = shards;
+
+    for (const s of shards) {
+      const wPos = s.restLocal.clone().add(new THREE.Vector3(0, rec.size.y * 0.5, 0)).applyMatrix4(parentGrp.matrixWorld);
+      const sg = new THREE.Group();
+      sg.name = 'Voronoi_Shard';
+      sg.position.copy(wPos);
+      sg.quaternion.copy(parentGrp.quaternion);
+      sg.add(s.mesh);
+      scene.add(sg);
+      const sEnt = APP.registerEntity(sg, {
+        name: 'Broken Shard',
+        category: 'shard',
+        grabbable: true,
+        holdable: true,
+        physics: { enabled: true, gravity: !timeState.frozen, vel: s.vel.clone(), bounce: 0.25, friction: 0.84 }
+      });
+      if (timeState.frozen && sEnt.physics) {
+        sEnt._frozenTimeSave = { gravity: true, vel: s.vel.clone() };
+        sEnt.physics.gravity = false;
+        sEnt.physics.vel.set(0, 0, 0);
+      }
+      s.ent = sEnt;
+    }
+
+    // Fine fracture dust motes
+    const dCount = 110, dPos = new Float32Array(dCount * 3), dVel = [];
+    for (let i = 0; i < dCount; i++) {
+      dPos[i * 3] = worldImpactPt.x + (Math.random() - 0.5) * 0.14;
+      dPos[i * 3 + 1] = worldImpactPt.y + (Math.random() - 0.5) * 0.14;
+      dPos[i * 3 + 2] = worldImpactPt.z + (Math.random() - 0.5) * 0.14;
+      dVel.push(new THREE.Vector3((Math.random() - 0.5) * 0.55, (Math.random() - 0.3) * 0.45, (Math.random() - 0.5) * 0.55));
+    }
+    const dGeo = new THREE.BufferGeometry(); dGeo.setAttribute('position', new THREE.BufferAttribute(dPos, 3));
+    const dPts = new THREE.Points(dGeo, new THREE.PointsMaterial({ color: rec.style === 'glass' ? 0xe0f2fe : 0xd6d3d1, size: 0.008, transparent: true, opacity: 0.72, depthWrite: false }));
+    scene.add(dPts);
+    activeDustMotes.push({ pts: dPts, vel: dVel, age: 0 });
+    return { ok: true, shards: shards.length };
+  }
+
+  function shatterAnyEntity(targetQuery) {
+    const intact = voronoiGroups.find((r) => !r.broken && r.wholeEnt?.group?.parent);
+    if (intact) {
+      const pt = intact.wholeEnt.group.position.clone().add(new THREE.Vector3(0, intact.size.y * 0.5, 0));
+      const { hf } = getHeadPose();
+      return shatterVoronoiRecord(intact, pt, hf.clone().normalize());
+    }
+    const ent = APP.findEntity?.(targetQuery || 'latest');
+    if (!ent || !ent.group?.parent) return spawnBreakableTarget('glass');
+    const box = new THREE.Box3().setFromObject(ent.group);
+    const sz = new THREE.Vector3(), cen = new THREE.Vector3();
+    box.getSize(sz); box.getCenter(cen);
+    const rec = { id: 'dyn_' + ent.id, wholeEnt: ent, wholeMesh: ent.group, size: sz.max(new THREE.Vector3(0.2, 0.2, 0.2)), style: 'stone', broken: false, brokenAtSimTime: -1, shards: [] };
+    voronoiGroups.push(rec);
+    const { hf } = getHeadPose();
+    return shatterVoronoiRecord(rec, cen, hf.clone().normalize());
+  }
+
+  // ====================================================================
+  // 5. VERLET CLOTH SIMULATION (With APP.sim.burnCloth Hook)
+  // ====================================================================
+  const cloths = [];
+  function spawnFallingCloth() {
+    const COLS = 18, ROWS = 18, W = 0.72, H = 0.72, dx = W / (COLS - 1), dy = H / (ROWS - 1);
+    const geo = new THREE.BufferGeometry();
+    const pos = new Float32Array(COLS * ROWS * 3), idx = [];
+    for (let r = 0; r < ROWS - 1; r++) for (let c = 0; c < COLS - 1; c++) {
+      const a = r * COLS + c, b = a + 1, d = a + COLS, e = d + 1;
+      idx.push(a, d, b, b, d, e);
+    }
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setIndex(idx);
+    const mat = new THREE.MeshStandardMaterial({ color: 0x0f766e, roughness: 0.78, metalness: 0.04, side: THREE.DoubleSide });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.castShadow = true; mesh.receiveShadow = true; mesh.frustumCulled = false;
+    scene.add(mesh);
+
+    const sp = APP.getSpawnPosition ? APP.getSpawnPosition(1.1, true) : new THREE.Vector3(0, 0, -1.1);
+    const cur = [], prev = [], cons = [];
+    for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+      const p = new THREE.Vector3(sp.x + (c - COLS * 0.5) * dx, 1.55 - r * 0.01, sp.z + (r - ROWS * 0.5) * dy);
+      cur.push(p); prev.push(p.clone());
+      const i = r * COLS + c;
+      if (c < COLS - 1) cons.push([i, i + 1, dx]);
+      if (r < ROWS - 1) cons.push([i, i + COLS, dy]);
+    }
+    const ent = APP.registerEntity(mesh, { name: 'Falling Verlet Cloth', category: 'cloth', grabbable: false, physics: { enabled: false } });
+    const rec = { mesh, geo, COLS, ROWS, cur, prev, cons, ent, burning: false };
+    cloths.push(rec);
+    return { ok: true, id: ent.id, message: 'Dropped physical Verlet cloth — grab or freeze it mid-air!' };
+  }
+
+  function stepCloths(dtEff, handPts) {
+    for (const cl of cloths) {
+      if (!cl.mesh.parent) continue;
+      // Hand grabbing & pushing cloth (works LIVE and FROZEN!)
+      for (const hp of handPts) {
+        for (let i = 0; i < cl.cur.length; i++) {
+          const d = cl.cur[i].distanceTo(hp.pos);
+          if (d < 0.14) {
+            if (hp.grabbing) {
+              cl.cur[i].lerp(hp.pos, 0.75);
+              cl.prev[i].copy(cl.cur[i]);
+            } else if (d > 1e-4) {
+              const push = cl.cur[i].clone().sub(hp.pos).normalize().multiplyScalar(0.14 - d);
+              cl.cur[i].add(push);
+            }
+          }
+        }
+      }
+      if (dtEff > 0) {
+        const gStep = -7.8 * dtEff * dtEff;
+        for (let i = 0; i < cl.cur.length; i++) {
+          const vx = (cl.cur[i].x - cl.prev[i].x) * 0.975, vy = (cl.cur[i].y - cl.prev[i].y) * 0.975, vz = (cl.cur[i].z - cl.prev[i].z) * 0.975;
+          cl.prev[i].copy(cl.cur[i]);
+          cl.cur[i].x += vx; cl.cur[i].y += vy + gStep; cl.cur[i].z += vz;
+          if (cl.cur[i].y < 0.018) cl.cur[i].y = 0.018;
+        }
+        const tmpD = new THREE.Vector3();
+        for (let it = 0; it < 4; it++) {
+          for (const [ia, ib, rest] of cl.cons) {
+            tmpD.subVectors(cl.cur[ib], cl.cur[ia]);
+            const d = tmpD.length();
+            if (d > 1e-5) {
+              const diff = (d - rest) / d * 0.45;
+              cl.cur[ia].addScaledVector(tmpD, diff);
+              cl.cur[ib].addScaledVector(tmpD, -diff);
+            }
+          }
+        }
+      }
+      const arr = cl.geo.attributes.position.array;
+      for (let i = 0; i < cl.cur.length; i++) { arr[i * 3] = cl.cur[i].x; arr[i * 3 + 1] = cl.cur[i].y; arr[i * 3 + 2] = cl.cur[i].z; }
+      cl.geo.attributes.position.needsUpdate = true;
+      cl.geo.computeVertexNormals();
+    }
+  }
+
+  // ====================================================================
+  // 6. RING-BUFFER SNAPSHOT RECORD & RESTORE (FOR TRUE TIME REWIND)
+  // ====================================================================
+  function captureHistoryFrame() {
+    const snap = {
+      simTime: timeState.simTime,
+      pPos: new Float32Array(puffPos), pVel: new Float32Array(puffVel), pSize: new Float32Array(puffSize),
+      pTemp: new Float32Array(puffTemp), pLife: new Float32Array(puffLife), pAct: new Uint8Array(puffActive),
+      dPos: new Float32Array(dropPos), dVel: new Float32Array(dropVel), dLife: new Float32Array(dropLife), dMode: new Uint8Array(dropMode),
+      shards: [],
+      clothVerts: cloths.map((c) => c.cur.map((v) => v.clone()))
+    };
+    for (const vg of voronoiGroups) {
+      if (vg.broken) {
+        snap.shards.push({
+          vg, broken: true,
+          poses: vg.shards.map((s) => s.ent?.group ? { p: s.ent.group.position.clone(), q: s.ent.group.quaternion.clone(), v: s.ent.physics.vel.clone() } : null)
+        });
+      } else snap.shards.push({ vg, broken: false });
+    }
+    historyRing.push(snap);
+    if (historyRing.length > MAX_HIST) historyRing.shift();
+  }
+
+  function applyHistorySnapshot(snap) {
+    if (!snap) return;
+    timeState.simTime = snap.simTime;
+    puffPos.set(snap.pPos); puffVel.set(snap.pVel); puffSize.set(snap.pSize);
+    puffTemp.set(snap.pTemp); puffLife.set(snap.pLife); puffActive.set(snap.pAct);
+    dropPos.set(snap.dPos); dropVel.set(snap.dVel); dropLife.set(snap.dLife); dropMode.set(snap.dMode);
+
+    for (const sRec of snap.shards) {
+      const vg = sRec.vg;
+      if (!sRec.broken && vg.broken) {
+        // Rewind un-shatters the object back into its solid whole form!
+        vg.broken = false;
+        vg.wholeMesh.visible = true;
+        for (const sh of vg.shards) if (sh.ent) APP.removeEntity?.(sh.ent, false);
+        vg.shards = [];
+      } else if (sRec.broken && vg.broken) {
+        sRec.poses.forEach((ps, idx) => {
+          const sh = vg.shards[idx];
+          if (ps && sh?.ent?.group) {
+            sh.ent.group.position.copy(ps.p);
+            sh.ent.group.quaternion.copy(ps.q);
+            sh.ent.physics.vel.copy(ps.v);
+          }
+        });
+      }
+    }
+    cloths.forEach((c, ci) => {
+      const list = snap.clothVerts[ci];
+      if (list && list.length === c.cur.length) for (let k = 0; k < list.length; k++) { c.cur[k].copy(list[k]); c.prev[k].copy(list[k]); }
+    });
+  }
+
+  // ====================================================================
+  // 7. VR CONTROLLER + HAND-TRACKING AIR-DIAL + DESKTOP + HUD
+  // ====================================================================
+  function getHeadPose() {
+    const hp = new THREE.Vector3(0, 1.5, 0), hf = new THREE.Vector3(0, 0, -1);
+    if (APP.headPos && isFinite(APP.headPos.x)) hp.copy(APP.headPos);
+    if (APP.headFwd && APP.headFwd.lengthSq() > 0.01) hf.copy(APP.headFwd);
+    return { hp, hf };
+  }
+
+  const prevBtns = { leftGrip: false, rightGrip: false, leftPinch: false, lastPinchAt: 0 };
+  const tmpEuler = new THREE.Euler();
+
+  function pollXRTimeControls(dt) {
+    const hands = APP.hands || {};
+    const L = hands.left, R = hands.right;
+
+    // 1. VR Controllers: Side Grip (buttons[1]) freezes/resumes when NOT holding an entity; B Button (buttons[5]) rewinds!
+    if (L?.active && !L.isHand) {
+      const gripDown = !!(L.gamepad?.buttons?.[1]?.pressed || L.gripping);
+      if (gripDown && !prevBtns.leftGrip && !L.heldEntity) setTimeFrozen(!timeState.frozen);
+      prevBtns.leftGrip = gripDown;
+    } else prevBtns.leftGrip = false;
+
+    if (R?.active && !R.isHand) {
+      const gripDown = !!(R.gamepad?.buttons?.[1]?.pressed || R.gripping);
+      if (gripDown && !prevBtns.rightGrip && !R.heldEntity) setTimeFrozen(!timeState.frozen);
+      prevBtns.rightGrip = gripDown;
+
+      const bBtn = !!(R.gamepad?.buttons?.[5]?.pressed);
+      setRewindState(bBtn, 1.35);
+    } else {
+      prevBtns.rightGrip = false;
+    }
+
+    // 2. Hand Tracking: Left Pinch toggles Freeze; Rotating Left Hand like an air volume knob rewinds/controls time!
+    if (L?.active && L.isHand) {
+      const pinchNow = !!L.pinching;
+      const nowMs = performance.now();
+      if (pinchNow && !prevBtns.leftPinch && nowMs - prevBtns.lastPinchAt > 420) {
+        prevBtns.lastPinchAt = nowMs;
+        setTimeFrozen(!timeState.frozen);
+      }
+      prevBtns.leftPinch = pinchNow;
+
+      // Air Volume Knob Gesture: Left hand raised above waist (y > head.y - 0.55)
+      const hp = APP.headPos || new THREE.Vector3(0, 1.5, 0);
+      if (L.wristPos && L.wristPos.y > hp.y - 0.55 && L.quat) {
+        tmpEuler.setFromQuaternion(L.quat, 'YXZ');
+        const roll = tmpEuler.z;
+        if (timeState.dialAnglePrev === null) timeState.dialAnglePrev = roll;
+        let dRoll = roll - timeState.dialAnglePrev;
+        if (dRoll > Math.PI) dRoll -= Math.PI * 2;
+        if (dRoll < -Math.PI) dRoll += Math.PI * 2;
+        timeState.dialAnglePrev = roll;
+
+        if (Math.abs(dRoll) > 0.045 && dRoll > 0) {
+          // Rotating left hand counter-clockwise like turning down a volume knob -> REWIND TIME!
+          timeState.dialActive = true;
+          setRewindState(true, Math.min(2.5, 0.7 + dRoll * 12));
+        } else if (timeState.dialActive && Math.abs(dRoll) < 0.015) {
+          // Keep rewinding briefly while held rotated, stop if turned back
+        } else if (dRoll < -0.045) {
+          timeState.dialActive = false;
+          setRewindState(false);
+        }
+        dialGroup.visible = timeState.rewinding || timeState.frozen;
+        dialGroup.position.copy(L.wristPos).add(new THREE.Vector3(0, 0.09, 0));
+        dialGroup.lookAt(hp);
+        dialNeedlePivot.rotation.z = roll;
+      } else {
+        timeState.dialAnglePrev = null;
+        dialGroup.visible = false;
+      }
+    } else {
+      prevBtns.leftPinch = false;
+      timeState.dialAnglePrev = null;
+      if (!R?.gamepad?.buttons?.[5]?.pressed) dialGroup.visible = false;
+    }
+  }
+
+  function stepSimulation(dt, elapsed) {
+    const safeDt = Math.min(0.04, Math.max(0.004, dt || 0.016));
+    pollXRTimeControls(safeDt);
+
+    // Build unified hand collider & velocity list (supports VR hands, controllers & desktop mouse)
+    const handPts = [];
+    for (const [hk, h] of Object.entries(APP.hands || {})) {
+      if (!h || !h.active) continue;
+      const pos = h.isHand ? (h.fingerTips?.index || h.pos) : h.pos;
+      if (!pos) continue;
+      const prev = prevHandPos.get(hk);
+      const vel = prev ? tmpHandVel.copy(pos).sub(prev).divideScalar(safeDt).clone() : new THREE.Vector3();
+      prevHandPos.set(hk, pos.clone());
+      handPts.push({ key: hk, pos: pos.clone(), vel, grabbing: !!(h.pinching || h.trigger || h.gripping) });
+
+      // Mark entities moved while frozen so their new position holds on unfreeze
+      if (timeState.frozen && h.heldEntity) h.heldEntity._movedWhileFrozen = true;
+    }
+
+    if (timeState.rewinding && historyRing.length > 0) {
+      const stepsBack = Math.max(1, Math.round(timeState.rewindSpeed));
+      let snap = null;
+      for (let s = 0; s < stepsBack && historyRing.length > 0; s++) snap = historyRing.pop();
+      applyHistorySnapshot(snap);
+      stepExplosion(0, handPts);
+      stepFluidAndRain(0, handPts);
+      stepCloths(0, handPts);
+      return;
+    }
+
+    const dtEff = timeState.frozen ? 0 : safeDt * timeState.scale;
+    if (dtEff > 0) timeState.simTime += dtEff;
+
+    stepExplosion(dtEff, handPts);
+    stepFluidAndRain(dtEff, handPts);
+    stepCloths(dtEff, handPts);
+
+    // Step Voronoi shard floor bounce + dust
+    for (const vg of voronoiGroups) {
+      if (!vg.broken) continue;
+      for (const sh of vg.shards) {
+        if (!sh.ent?.group || sh.ent.isHeld || timeState.frozen) continue;
+        sh.ent.group.rotation.x += sh.angVel.x * dtEff;
+        sh.ent.group.rotation.y += sh.angVel.y * dtEff;
+        sh.ent.group.rotation.z += sh.angVel.z * dtEff;
+        if (sh.ent.physics.grounded) sh.angVel.multiplyScalar(0.86);
+      }
+    }
+    for (let i = activeDustMotes.length - 1; i >= 0; i--) {
+      const dm = activeDustMotes[i];
+      if (dtEff > 0) {
+        dm.age += dtEff;
+        const arr = dm.pts.geometry.attributes.position.array;
+        for (let k = 0; k < dm.vel.length; k++) {
+          dm.vel[k].y -= 0.65 * dtEff;
+          dm.vel[k].multiplyScalar(0.96);
+          arr[k * 3] += dm.vel[k].x * dtEff;
+          arr[k * 3 + 1] = Math.max(0.01, arr[k * 3 + 1] + dm.vel[k].y * dtEff);
+          arr[k * 3 + 2] += dm.vel[k].z * dtEff;
+        }
+        dm.pts.geometry.attributes.position.needsUpdate = true;
+        dm.pts.material.opacity = Math.max(0, 0.72 * (1 - dm.age / 2.6));
+        if (dm.age > 2.6) { scene.remove(dm.pts); dm.pts.geometry.dispose(); dm.pts.material.dispose(); activeDustMotes.splice(i, 1); }
+      }
+    }
+
+    // Record history @ 30Hz while time flows forward
+    if (dtEff > 0 && performance.now() - timeState.lastRecordAt > 33) {
+      timeState.lastRecordAt = performance.now();
+      captureHistoryFrame();
+    }
+  }
+
+  // Compact Floating Time & FX Pill
+  function ensureTimeHUD() {
+    if (hudEl && document.body.contains(hudEl)) return hudEl;
+    const old = document.getElementById('nxr-time-hud'); if (old) old.remove();
+    const el = document.createElement('div');
+    el.id = 'nxr-time-hud';
+    el.style.cssText = 'position:fixed;left:14px;top:64px;z-index:9995;display:none;flex-wrap:wrap;gap:5px;max-width:320px;padding:8px;border-radius:12px;background:rgba(8,14,26,0.88);backdrop-filter:blur(12px);border:1px solid rgba(56,189,248,0.35);font-family:system-ui,sans-serif;font-size:11px;color:#e2e8f0;pointer-events:auto;';
+    ['pointerdown', 'mousedown', 'touchstart'].forEach((ev) => el.addEventListener(ev, (e) => e.stopPropagation()));
+    el.innerHTML = `
+      <button type="button" class="btn" id="th-frz">⏸ Freeze (Space)</button>
+      <button type="button" class="btn" id="th-rew">⏪ Hold Rewind (R)</button>
+      <button type="button" class="btn" id="th-exp">💥 Explosion</button>
+      <button type="button" class="btn" id="th-pour">💧 Water Pour</button>
+      <button type="button" class="btn" id="th-rain">🌧 Rain</button>
+      <button type="button" class="btn" id="th-glass">🪟 Breakable Glass</button>
+      <button type="button" class="btn" id="th-shat">⚡ Shatter</button>
+      <button type="button" class="btn" id="th-cloth">🧣 Drop Cloth</button>
+    `;
+    document.body.appendChild(el);
+    hudEl = el;
+    el.querySelector('#th-frz').onclick = () => setTimeFrozen(!timeState.frozen);
+    const rewBtn = el.querySelector('#th-rew');
+    rewBtn.onpointerdown = () => setRewindState(true, 1.35);
+    rewBtn.onpointerup = () => setRewindState(false);
+    rewBtn.onpointerleave = () => setRewindState(false);
+    el.querySelector('#th-exp').onclick = () => spawnExplosion();
+    el.querySelector('#th-pour').onclick = () => spawnWaterPour();
+    el.querySelector('#th-rain').onclick = () => setRainEnabled();
+    el.querySelector('#th-glass').onclick = () => spawnBreakableTarget('glass');
+    el.querySelector('#th-shat').onclick = () => shatterAnyEntity('latest');
+    el.querySelector('#th-cloth').onclick = () => spawnFallingCloth();
+    return el;
+  }
+
+  function syncTimeHUD() {
+    if (!hudEl) return;
+    const fBtn = hudEl.querySelector('#th-frz');
+    if (fBtn) {
+      fBtn.textContent = timeState.frozen ? '▶ Resume (Space)' : '⏸ Freeze (Space)';
+      fBtn.classList.toggle('active', timeState.frozen);
+    }
+  }
+
+  function onKeyDown(e) {
+    if (document.activeElement && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) return;
+    if (e.code === 'Space') { e.preventDefault(); setTimeFrozen(!timeState.frozen); }
+    if (e.key === 'r' || e.key === 'R') setRewindState(true, 1.4);
+  }
+  function onKeyUp(e) {
+    if (e.key === 'r' || e.key === 'R') setRewindState(false);
+  }
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+
+  const unsubFrame = APP.onUpdate ? APP.onUpdate(stepSimulation) : null;
+  if (!unsubFrame && APP.frameHooks) APP.frameHooks.add(stepSimulation);
+
+  APP.time = {
+    freeze: () => setTimeFrozen(true),
+    unfreeze: () => setTimeFrozen(false),
+    toggleFreeze: () => setTimeFrozen(!timeState.frozen),
+    setRewind: setRewindState,
+    isFrozen: () => timeState.frozen,
+    getScale: () => timeState.scale,
+    openHUD: (v = true) => { ensureTimeHUD().style.display = v ? 'flex' : 'none'; syncTimeHUD(); }
+  };
+
+  APP.sim = {
+    explode: spawnExplosion,
+    pourWater: spawnWaterPour,
+    splashWater: spawnWaterSplash,
+    toggleRain: setRainEnabled,
+    spawnBreakable: spawnBreakableTarget,
+    shatter: shatterAnyEntity,
+    spawnCloth: spawnFallingCloth,
+    burnCloth: () => { if (!cloths.length) spawnFallingCloth(); return spawnExplosion(cloths[0].cur[0], 0.55); }
+  };
+
+  APP.registerBotTool?.({
+    name: 'time_and_physics_sim',
+    description: 'Control Time Freeze / Resume / Rewind OR spawn realistic volumetric explosion, pouring water, water splash, reflective rain, breakable Voronoi glass/stone, shatter object, or falling cloth.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', description: 'freeze | unfreeze | rewind | explosion | water_pour | water_splash | rain | spawn_glass | spawn_stone | shatter | cloth' },
+        target: { type: 'string', description: 'Optional target entity for shatter' }
+      },
+      required: ['action']
+    }
+  }, async (a) => {
+    const act = String(a?.action || '').toLowerCase();
+    if (act === 'freeze') return { ok: true, frozen: setTimeFrozen(true) };
+    if (act === 'unfreeze' || act === 'resume') return { ok: true, frozen: setTimeFrozen(false) };
+    if (act === 'rewind') { setRewindState(true, 1.4); setTimeout(() => setRewindState(false), 1800); return { ok: true, message: 'Rewound time.' }; }
+    if (act === 'explosion') return spawnExplosion();
+    if (act === 'water_pour') return spawnWaterPour();
+    if (act === 'water_splash') return spawnWaterSplash();
+    if (act === 'rain') return setRainEnabled(true);
+    if (act === 'spawn_glass') return spawnBreakableTarget('glass');
+    if (act === 'spawn_stone') return spawnBreakableTarget('stone');
+    if (act === 'shatter') return shatterAnyEntity(a.target || 'latest');
+    if (act === 'cloth') return spawnFallingCloth();
+    return { ok: false };
+  });
+
+  APP._inst2Cleanup = function () {
+    if (typeof unsubFrame === 'function') unsubFrame(); else APP.frameHooks?.delete(stepSimulation);
+    window.removeEventListener('keydown', onKeyDown);
+    window.removeEventListener('keyup', onKeyUp);
+    if (hudEl?.parentNode) hudEl.parentNode.removeChild(hudEl);
+    [dialGroup, puffPoints, waterBasinMesh, streamMesh, dropInst].forEach((o) => { if (o.parent) o.parent.remove(o); });
+    puffGeo.dispose(); puffMat.dispose(); puffAtlasTex.dispose();
+    waterGeo.dispose(); waterMat.dispose(); dropGeo.dispose();
+    for (const sr of shockRings) { scene.remove(sr.mesh); sr.mesh.geometry.dispose(); sr.mesh.material.dispose(); }
+    for (const el of expLights) scene.remove(el.light);
+    for (const dm of activeDustMotes) { scene.remove(dm.pts); dm.pts.geometry.dispose(); dm.pts.material.dispose(); }
+  };
+
+  APP.registerAbilityHandler?.('time_physics_sandbox', function (text) {
+    const low = String(text || '').toLowerCase();
+    ensureTimeHUD().style.display = 'flex';
+    if (low.includes('unfreeze') || low.includes('resume')) return { ok: true, frozen: setTimeFrozen(false) };
+    if (low.includes('freeze') || low.includes('تجميد')) return { ok: true, frozen: setTimeFrozen(true) };
+    if (low.includes('rewind') || low.includes('reverse') || low.includes('ارجاع')) { setRewindState(true, 1.4); setTimeout(() => setRewindState(false), 1800); return { ok: true }; }
+    if (low.includes('explos') || low.includes('explod') || low.includes('انفجار')) return spawnExplosion();
+    if (low.includes('pour') || low.includes('water') || low.includes('ماء')) return spawnWaterPour();
+    if (low.includes('splash')) return spawnWaterSplash();
+    if (low.includes('rain') || low.includes('مطر')) return setRainEnabled(true);
+    if (low.includes('shatter') || low.includes('break') || low.includes('voronoi') || low.includes('كسر')) return shatterAnyEntity('latest');
+    if (low.includes('cloth') || low.includes('قماش')) return spawnFallingCloth();
+    return { ok: true, message: 'Time & Physics Sandbox HUD opened!' };
+  });
+})();
+@end
+
+# ----------------------------------------------------------------------
+# Pinned Quick-Launch Controls (VR Toolbar & 2D HUD)
+# ----------------------------------------------------------------------
+@ability: time_freeze_toggle
+@pin: Freeze Time
+@desc: Toggle Time Freeze / Resume.
+@match: toggle time | pause time
+@code:
+return { ok: true, frozen: APP.time?.toggleFreeze?.() };
+@end
+
+@ability: fx_explosion_pin
+@pin: Explosion
+@desc: Trigger realistic volumetric Houdini-style explosion.
+@match: make explosion | trigger explosion
+@code:
+return APP.sim?.explode?.();
+@end
+
+@ability: fx_water_pour_pin
+@pin: Water Pour
+@desc: Pour realistic reflective water onto the shallow-water wave surface.
+@match: pour water | make water pour
+@code:
+return APP.sim?.pourWater?.();
+@end
+
+@ability: fx_rain_pin
+@pin: Rain FX
+@desc: Toggle environment-reflective falling raindrops.
+@match: make it rain | toggle rain
+@code:
+return APP.sim?.toggleRain?.();
+@end
+
+@ability: fx_voronoi_pin
+@pin: Break Glass
+@desc: Spawn & shatter realistic clustered Voronoi breakable glass.
+@match: break glass | spawn breakable
+@code:
+return APP.sim?.spawnBreakable?.('glass');
+@end
