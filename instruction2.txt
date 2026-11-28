@@ -1,0 +1,871 @@
+@ability: time_control
+@autorun
+@pin: Time
+@desc: Freezes and resumes time with the left-hand pinch, the controller side trigger, or Space. Rewinds with the B button, the key B, or a left-hand roll gesture while frozen (roll one way to rewind, the other way to replay forward). Records snapshots while live, and restores each entity's memorised velocity when time resumes, so physics continues from the reversed state.
+@match: freeze time | stop time | pause time | time freeze | start time | resume time | reverse time | rewind time | time reverse
+@code:
+(async function () {
+  if (typeof APP._inst4Cleanup === 'function') { try { APP._inst4Cleanup(); } catch (_) {} }
+
+  const TC = APP._timeCtl || (APP._timeCtl = {
+    frozen: false,
+    mode: 'live',           // 'live' | 'frozen' | 'rewind'
+    rewindDir: 0,           // -1 rewind, +1 forward replay
+    rewindSpeed: 2,         // snapshots per frame while rewinding
+    maxFrames: 900,         // about 15 s at 60 fps
+    frames: [],
+    cursor: 0,
+    timed: new Map(),       // ent -> Object3D
+    extras: new Map(),      // ent -> { get(), set(v) } for custom effect state
+    saved: new Map(),       // ent -> physics.enabled before freeze
+    hooks: [],              // fn(frozenBool) for systems outside entities (APP.sim, cloth)
+    rollAcc: 0,
+    rollDriven: false,
+    prevLeftQ: null,
+    prevB: false,
+    keyBound: false,
+    loop: null
+  });
+
+  TC.track = (ent, obj) => { TC.timed.set(ent, obj || ent.group); return ent; };
+  TC.untrack = (ent) => { TC.timed.delete(ent); TC.extras.delete(ent); };
+  TC.trackExtra = (ent, get, set) => { TC.extras.set(ent, { get, set }); };
+
+  function snapshot() {
+    const fr = [];
+    TC.timed.forEach((obj, ent) => {
+      if (!obj) return;
+      const ex = TC.extras.get(ent);
+      fr.push({
+        ent,
+        pos: obj.position.clone(),
+        quat: obj.quaternion.clone(),
+        vel: ent.physics && ent.physics.vel ? ent.physics.vel.clone() : null,
+        extra: ex ? ex.get() : null
+      });
+    });
+    return fr;
+  }
+
+  function applyFrame(fr) {
+    for (const e of fr) {
+      const obj = TC.timed.get(e.ent);
+      if (!obj) continue;
+      obj.position.copy(e.pos);
+      obj.quaternion.copy(e.quat);
+      if (e.vel && e.ent.physics && e.ent.physics.vel) e.ent.physics.vel.copy(e.vel);
+      const ex = TC.extras.get(e.ent);
+      if (ex && e.extra !== null) ex.set(e.extra);
+    }
+  }
+
+  TC.setMode = (mode) => {
+    const frozenNow = mode !== 'live';
+    if (frozenNow && !TC.frozen) {
+      TC.frozen = true;
+      TC.cursor = Math.max(0, TC.frames.length - 1);
+      TC.timed.forEach((obj, ent) => {
+        if (ent.physics) { TC.saved.set(ent, ent.physics.enabled); ent.physics.enabled = false; }
+      });
+      TC.hooks.forEach(h => { try { h(true); } catch (_) {} });
+    } else if (!frozenNow && TC.frozen) {
+      // Fork the timeline: discard the future beyond the rewound point.
+      if (TC.cursor < TC.frames.length - 1) TC.frames.length = TC.cursor + 1;
+      TC.timed.forEach((obj, ent) => {
+        if (ent.physics) ent.physics.enabled = TC.saved.has(ent) ? TC.saved.get(ent) : true;
+      });
+      TC.saved.clear();
+      TC.frozen = false;
+      TC.rewindDir = 0;
+      TC.hooks.forEach(h => { try { h(false); } catch (_) {} });
+    }
+    TC.mode = mode;
+    if (mode !== 'rewind') TC.rewindDir = 0;
+    APP.timeFrozen = TC.frozen;
+  };
+
+  TC.rewind = (dir) => {
+    if (!TC.frozen) TC.setMode('frozen');
+    TC.mode = 'rewind';
+    TC.rewindDir = dir;
+  };
+
+  TC.toggleRewind = () => {
+    if (TC.mode === 'rewind') TC.setMode('frozen');
+    else TC.rewind(-1);
+  };
+
+  // Command from @pin or @match. Command may be an empty string.
+  const cmd = (command || '').toLowerCase();
+  if (cmd) {
+    if (/start|resume|unfreeze/.test(cmd)) TC.setMode('live');
+    else if (/reverse|rewind/.test(cmd)) TC.rewind(-1);
+    else if (/freeze|stop|pause/.test(cmd)) TC.setMode('frozen');
+  }
+
+  if (!TC.keyBound) {
+    TC._onKey = (e) => {
+      if (e.key === 'b' || e.key === 'B') TC.toggleRewind();
+      if (e.code === 'Space') TC.setMode(TC.frozen ? 'live' : 'frozen');
+    };
+    window.addEventListener('keydown', TC._onKey);
+    TC.keyBound = true;
+  }
+
+  TC.loop = APP.onUpdate((dt) => {
+    // Recording while live
+    if (TC.mode === 'live') {
+      TC.frames.push(snapshot());
+      if (TC.frames.length > TC.maxFrames) TC.frames.shift();
+      TC.cursor = TC.frames.length - 1;
+    }
+
+    // Rewind / forward replay
+    if (TC.mode === 'rewind') {
+      TC.cursor = Math.max(0, Math.min(TC.frames.length - 1, TC.cursor + TC.rewindDir * TC.rewindSpeed));
+      const fr = TC.frames[TC.cursor];
+      if (fr) applyFrame(fr);
+      const atStart = TC.rewindDir < 0 && TC.cursor === 0;
+      const atEnd = TC.rewindDir > 0 && TC.cursor === TC.frames.length - 1;
+      if (atStart || atEnd) { TC.mode = 'frozen'; TC.rewindDir = 0; }
+    }
+
+    // Side trigger or left pinch toggles freeze
+    const L = APP.hands && APP.hands.left;
+    const R = APP.hands && APP.hands.right;
+    if ((L && L.justPinched) || (L && L.justTriggered) || (R && R.justTriggered)) {
+      TC.setMode(TC.frozen ? 'live' : 'frozen');
+    }
+
+    // B button on a controller (gamepad button index 1)
+    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+    let bNow = false;
+    for (const p of pads) if (p && p.buttons && p.buttons[1] && p.buttons[1].pressed) bNow = true;
+    if (bNow && !TC.prevB) TC.toggleRewind();
+    TC.prevB = bNow;
+
+    // Left-hand roll gesture while frozen (like turning a volume knob in the air)
+    if (TC.frozen && L && L.active && L.quat) {
+      if (TC.prevLeftQ) {
+        const rel = TC.prevLeftQ.clone().invert().multiply(L.quat);
+        const ang = 2 * Math.acos(Math.min(1, Math.abs(rel.w)));
+        const sgn = Math.sign(rel.w || 1) * Math.sign(rel.z || 0);
+        TC.rollAcc = TC.rollAcc * 0.9 + sgn * ang;
+      }
+      TC.prevLeftQ = L.quat.clone();
+      if (Math.abs(TC.rollAcc) > 0.08) {
+        TC.rollDriven = true;
+        TC.rewind(TC.rollAcc > 0 ? -1 : 1);
+      } else if (TC.rollDriven) {
+        TC.rollDriven = false;
+        if (TC.mode === 'rewind') TC.setMode('frozen');
+      }
+    } else {
+      TC.prevLeftQ = null;
+      TC.rollAcc *= 0.9;
+      if (TC.rollDriven) { TC.rollDriven = false; if (TC.mode === 'rewind') TC.setMode('frozen'); }
+    }
+  });
+
+  APP._inst4Cleanup = () => {
+    if (TC.loop) { try { TC.loop(); } catch (_) {} TC.loop = null; }
+    if (TC._onKey) window.removeEventListener('keydown', TC._onKey);
+    TC.keyBound = false;
+    TC.setMode('live');
+  };
+
+  APP.ui && APP.ui.toast && APP.ui.toast('Time control ready: pinch / trigger = freeze, B = rewind', 3000);
+  return { ok: true, message: 'time_control active' };
+})();
+@end
+
+@ability: explosion_volumetric
+@pin: Explosion
+@desc: Creates a raymarched volumetric explosion: dense cloudy black smoke, a fire core, and turbulent smoke. Hands push the smoke and leave trailing smoke wherever they move through it. Time freeze holds the explosion mid-blast, and rewind plays it backward.
+@match: explosion | explode | blast | bomb | boom
+@code:
+(async function () {
+  const TC = APP._timeCtl;
+  const pos = APP.getSpawnPosition(1.6, true);
+  const SIZE = 2.6;
+
+  const VS = `
+    varying vec3 vLocal;
+    void main() {
+      vLocal = position;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `;
+
+  const FS = `
+    precision highp float;
+    uniform float uTime;
+    uniform float uBurst;
+    uniform float uFire;
+    uniform vec3 uCamLocal;
+    uniform vec3 uHands[3];
+    uniform float uHandOn[3];
+    uniform vec4 uTrail[64];
+    varying vec3 vLocal;
+
+    float hash(vec3 p) {
+      p = fract(p * 0.3183099 + 0.1);
+      p *= 17.0;
+      return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+    }
+    float noise(vec3 x) {
+      vec3 i = floor(x);
+      vec3 f = fract(x);
+      f = f * f * (3.0 - 2.0 * f);
+      float n000 = hash(i);
+      float n100 = hash(i + vec3(1,0,0));
+      float n010 = hash(i + vec3(0,1,0));
+      float n110 = hash(i + vec3(1,1,0));
+      float n001 = hash(i + vec3(0,0,1));
+      float n101 = hash(i + vec3(1,0,1));
+      float n011 = hash(i + vec3(0,1,1));
+      float n111 = hash(i + vec3(1,1,1));
+      return mix(mix(mix(n000,n100,f.x), mix(n010,n110,f.x), f.y),
+                 mix(mix(n001,n101,f.x), mix(n011,n111,f.x), f.y), f.z);
+    }
+    float fbm(vec3 p) {
+      float s = 0.0;
+      float a = 0.5;
+      for (int i = 0; i < 5; i++) {
+        s += a * noise(p);
+        p = p * 2.03 + vec3(1.7, 9.2, 3.1);
+        a *= 0.5;
+      }
+      return s;
+    }
+
+    float density(vec3 p, out float fireHeat) {
+      vec3 q = p;
+      // Hand displacement: the smoke bends around each hand
+      for (int i = 0; i < 3; i++) {
+        if (uHandOn[i] > 0.5) {
+          vec3 d = p - uHands[i];
+          float w = exp(-dot(d, d) * 6.0);
+          q += normalize(d + 1e-4) * w * 0.22;
+        }
+      }
+      float r = length(p);
+      float envelope = uBurst * (exp(-r * r * 1.1) + 0.25 * exp(-r * 0.7));
+      float base = fbm(q * 2.2 + vec3(0.0, uTime * 0.35, 0.0));
+      float dens = max(0.0, base * 1.7 - 0.5) * envelope;
+
+      // Smoke trails left by hands
+      for (int i = 0; i < 64; i++) {
+        if (uTrail[i].w > 0.0) {
+          vec3 d = p - uTrail[i].xyz;
+          dens += exp(-dot(d, d) * 18.0) * uTrail[i].w * 0.7;
+        }
+      }
+
+      // Fire core
+      float core = exp(-r * 2.2) * uFire;
+      float flick = smoothstep(0.45, 0.85, fbm(q * 4.0 + uTime * 1.5));
+      fireHeat = core * flick;
+      return dens;
+    }
+
+    void main() {
+      vec3 ro = uCamLocal;
+      vec3 rd = normalize(vLocal - uCamLocal);
+      vec3 inv = 1.0 / rd;
+      vec3 t0 = (-1.0 - ro) * inv;
+      vec3 t1 = (1.0 - ro) * inv;
+      vec3 tmin = min(t0, t1);
+      vec3 tmax = max(t0, t1);
+      float tn = max(max(tmin.x, tmin.y), tmin.z);
+      float tf = min(min(tmax.x, tmax.y), tmax.z);
+      if (tf <= max(tn, 0.0)) discard;
+      tn = max(tn, 0.0);
+
+      const int STEPS = 40;
+      float dt = (tf - tn) / float(STEPS);
+      float T = 1.0;
+      vec3 col = vec3(0.0);
+      for (int i = 0; i < STEPS; i++) {
+        float t = tn + (float(i) + 0.5) * dt;
+        vec3 p = ro + rd * t;
+        float heat;
+        float d = density(p, heat);
+        if (d > 0.001) {
+          float alpha = 1.0 - exp(-d * 0.9 * dt * 4.0);
+          // Cloudy black smoke with a faint warm rim from the fire
+          vec3 smoke = vec3(0.045, 0.045, 0.05) + vec3(0.12) * exp(-length(p) * 1.3);
+          vec3 emit = vec3(1.0, 0.42, 0.12) * heat * 9.0 + vec3(1.0, 0.7, 0.4) * heat * heat * 4.0;
+          col += (smoke * alpha + emit * alpha) * T;
+          T *= (1.0 - alpha);
+          if (T < 0.02) break;
+        }
+      }
+      gl_FragColor = vec4(col, 1.0 - T);
+    }
+  `;
+
+  const uniforms = {
+    uTime: { value: 0 },
+    uBurst: { value: 1 },
+    uFire: { value: 1 },
+    uCamLocal: { value: new THREE.Vector3() },
+    uHands: { value: [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()] },
+    uHandOn: { value: [0, 0, 0] },
+    uTrail: { value: Array.from({ length: 64 }, () => new THREE.Vector4()) }
+  };
+
+  const mat = new THREE.ShaderMaterial({
+    uniforms, vertexShader: VS, fragmentShader: FS,
+    side: THREE.BackSide, transparent: true, depthWrite: false
+  });
+
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(SIZE, SIZE, SIZE), mat);
+  mesh.renderOrder = 10;
+  const group = new THREE.Group();
+  group.add(mesh);
+  group.position.copy(pos);
+
+  // Flash light at the core, decays with the burst
+  const flash = new THREE.PointLight(0xffa860, 8, 6, 2);
+  group.add(flash);
+
+  const trail = [];
+  const prevLocal = { left: null, right: null };
+  const inv = new THREE.Matrix4();
+
+  const ent = APP.registerEntity(group, {
+    name: 'Explosion',
+    category: 'effect',
+    grabbable: false,
+    physics: { enabled: false },
+    onUpdate: (dt) => {
+      if (TC && TC.frozen && TC.mode !== 'rewind') return;
+      const d = Math.min(0.05, dt);
+      uniforms.uTime.value += d;
+      uniforms.uBurst.value = Math.max(0, uniforms.uBurst.value - d * 0.06);
+      uniforms.uFire.value = Math.max(0, 1 - uniforms.uTime.value / 4);
+      flash.intensity = 8 * Math.max(0, 1 - uniforms.uTime.value / 1.2);
+
+      group.updateMatrixWorld(true);
+      inv.copy(group.matrixWorld).invert();
+      uniforms.uCamLocal.value.copy(APP.camera.position).applyMatrix4(inv);
+
+      let n = 0;
+      for (const side of ['left', 'right']) {
+        const h = APP.hands && APP.hands[side];
+        if (!h || !h.active || !h.pos) { prevLocal[side] = null; continue; }
+        const local = h.pos.clone().applyMatrix4(inv);
+        if (n < 3) {
+          uniforms.uHands.value[n].copy(local);
+          uniforms.uHandOn.value[n] = 1;
+          n++;
+        }
+        const last = prevLocal[side];
+        prevLocal[side] = local.clone();
+        if (last && d > 0) {
+          const speed = local.distanceTo(last) / d;
+          if (speed > 0.15) trail.push({ p: local.clone(), life: 1 });
+        }
+      }
+      for (let i = n; i < 3; i++) uniforms.uHandOn.value[i] = 0;
+
+      for (let i = trail.length - 1; i >= 0; i--) {
+        trail[i].life -= d * 0.22;
+        if (trail[i].life <= 0) trail.splice(i, 1);
+      }
+      if (trail.length > 64) trail.splice(0, trail.length - 64);
+      for (let i = 0; i < 64; i++) {
+        const t = trail[i];
+        if (t) uniforms.uTrail.value[i].set(t.p.x, t.p.y, t.p.z, t.life * 0.8);
+        else uniforms.uTrail.value[i].set(0, 0, 0, 0);
+      }
+    }
+  });
+
+  APP.scene.add(group);
+  if (TC) {
+    TC.track(ent, group);
+    TC.trackExtra(
+      ent,
+      () => ({
+        t: uniforms.uTime.value,
+        b: uniforms.uBurst.value,
+        f: uniforms.uFire.value,
+        trail: trail.map(x => ({ p: x.p.clone(), life: x.life }))
+      }),
+      (s) => {
+        uniforms.uTime.value = s.t;
+        uniforms.uBurst.value = s.b;
+        uniforms.uFire.value = s.f;
+        trail.length = 0;
+        s.trail.forEach(x => trail.push({ p: x.p.clone(), life: x.life }));
+      }
+    );
+  }
+
+  APP.ui && APP.ui.toast && APP.ui.toast('Explosion', 2500);
+  return { ok: true, message: 'Volumetric explosion spawned' };
+})();
+@end
+
+@ability: water_pour_splash
+@pin: Water
+@desc: Realistic water pour from a glass with flow simulation, spreading on surfaces. Touching the pouring column with a moving hand triggers a splash that spreads through the simulation. Freezes with time control and resumes with its memorised state.
+@match: water | pour | pouring | splash | waves | liquid
+@code:
+(async function () {
+  if (typeof APP._waterCleanup === 'function') { try { APP._waterCleanup(); } catch (_) {} }
+
+  const TC = APP._timeCtl;
+  const cmd = (command || '').toLowerCase();
+  const fluid = /honey/.test(cmd) ? 'honey' : /mud/.test(cmd) ? 'mud' : 'water';
+
+  const from = APP.headPos.clone()
+    .add(APP.headFwd.clone().setY(0).normalize().multiplyScalar(0.6))
+    .add(new THREE.Vector3(0, 0.35, 0));
+
+  const pour = APP.sim && APP.sim.water ? APP.sim.water({
+    fluid,
+    thickness: 0.35,
+    mode: 'pouring',
+    container: 'glass_cup',
+    pouring: true,
+    spreading: true,
+    color: 0x7fc8f8,
+    radius: 0.05,
+    attach_to: 'latest'
+  }) : null;
+
+  if (TC && pour) TC.hooks.push((on) => { try { pour.pause && pour.pause(on); } catch (_) {} });
+
+  const streamX = from.x, streamZ = from.z, streamR = 0.12;
+  const prev = { left: null, right: null };
+  let cooldown = 0;
+
+  function splash(p, speed) {
+    APP.sim && APP.sim.water && APP.sim.water({
+      fluid,
+      mode: 'splashing',
+      thickness: Math.min(0.6, 0.1 + speed * 0.1),
+      spreading: true,
+      radius: 0.08,
+      color: 0x7fc8f8,
+      position: p.toArray()
+    });
+  }
+
+  const unsub = APP.onUpdate((dt) => {
+    const d = Math.min(0.05, dt);
+    cooldown -= d;
+    for (const side of ['left', 'right']) {
+      const h = APP.hands && APP.hands[side];
+      if (!h || !h.active || !h.pos) { prev[side] = null; continue; }
+      const p = h.pos;
+      const last = prev[side];
+      prev[side] = p.clone();
+      if (!last || d <= 0) continue;
+      const speed = p.distanceTo(last) / d;
+      const dxz = Math.hypot(p.x - streamX, p.z - streamZ);
+      const inStream = dxz < streamR && p.y < from.y && p.y > 0;
+      if (inStream && speed > 0.35 && cooldown <= 0) {
+        splash(p, speed);
+        cooldown = 0.12;
+      }
+    }
+  });
+
+  APP._waterCleanup = () => {
+    try { unsub(); } catch (_) {}
+    try { pour && pour.dispose && pour.dispose(); } catch (_) {}
+  };
+
+  APP.ui && APP.ui.toast && APP.ui.toast('Pouring water: touch the stream to splash', 3000);
+  return { ok: true, message: 'Water pour started' };
+})();
+@end
+
+@ability: rain_drops
+@pin: Rain
+@desc: Realistic rain with transparent refractive drops that reflect the environment and freeze in mid-air with time control. Touching a drop with a moving hand spreads it into a flattened puddle that fades. Drops are elongated, not spherical, with a little per-drop variation.
+@match: rain | raindrops | drizzle | storm
+@code:
+(async function () {
+  if (typeof APP._rainCleanup === 'function') { try { APP._rainCleanup(); } catch (_) {} }
+
+  const TC = APP._timeCtl;
+  const MAX = 220;
+  const UP = new THREE.Vector3(0, 1, 0);
+  const floorY = (APP.planes && APP.planes.find(p => p.semantic === 'floor')?.pos?.y) ?? (APP.headPos.y - 1.5);
+  const center = APP.headPos.clone();
+
+  const geo = new THREE.SphereGeometry(0.012, 14, 10);
+  geo.scale(1, 1.35, 1);
+  const mat = new THREE.MeshPhysicalMaterial({
+    color: 0xffffff,
+    roughness: 0.03,
+    metalness: 0,
+    transmission: 1,
+    thickness: 0.02,
+    ior: 1.33,
+    transparent: true,
+    opacity: 0.95,
+    clearcoat: 1,
+    clearcoatRoughness: 0.02,
+    envMapIntensity: 1.4,
+    envMap: APP.scene.environment || null
+  });
+
+  const mesh = new THREE.InstancedMesh(geo, mat, MAX);
+  mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  const group = new THREE.Group();
+  group.add(mesh);
+  APP.scene.add(group);
+
+  const drops = [];
+  function spawn(d) {
+    const ang = Math.random() * Math.PI * 2;
+    const rad = Math.sqrt(Math.random()) * 2.5;
+    return {
+      pos: new THREE.Vector3(center.x + Math.cos(ang) * rad, center.y + 0.8 + Math.random() * 1.4, center.z + Math.sin(ang) * rad),
+      vel: new THREE.Vector3(0, -(3.5 + Math.random() * 1.5), 0),
+      scale: 0.8 + Math.random() * 0.5,
+      state: 'fall',       // 'fall' | 'spread'
+      t: 0
+    };
+  }
+  for (let i = 0; i < MAX; i++) drops.push(spawn());
+
+  const dummy = new THREE.Object3D();
+  const prevHand = { left: null, right: null };
+  const tmpQ = new THREE.Quaternion();
+
+  const ent = APP.registerEntity(group, {
+    name: 'Rain',
+    category: 'effect',
+    grabbable: false,
+    physics: { enabled: false },
+    onUpdate: (dt) => {
+      if (TC && TC.frozen && TC.mode !== 'rewind') return;
+      const d = Math.min(0.05, dt);
+
+      for (const side of ['left', 'right']) {
+        const h = APP.hands && APP.hands[side];
+        if (!h || !h.active || !h.pos) { prevHand[side] = null; continue; }
+        const last = prevHand[side];
+        prevHand[side] = h.pos.clone();
+        if (!last || d <= 0) continue;
+        const handSpeed = h.pos.distanceTo(last) / d;
+        if (handSpeed < 0.1) continue;
+        for (const dr of drops) {
+          if (dr.state === 'fall' && dr.pos.distanceTo(h.pos) < 0.06) {
+            dr.state = 'spread';
+            dr.t = 0;
+          }
+        }
+      }
+
+      for (let i = 0; i < drops.length; i++) {
+        const dr = drops[i];
+        if (dr.state === 'fall') {
+          dr.pos.addScaledVector(dr.vel, d);
+          if (dr.pos.y < floorY) {
+            dr.state = 'spread'; dr.t = 0;
+            dr.pos.y = floorY + 0.002;
+          }
+        } else {
+          dr.t += d;
+          if (dr.t > 2.2) { drops[i] = spawn(); continue; }
+        }
+
+        dummy.position.copy(dr.pos);
+        if (dr.state === 'fall') {
+          tmpQ.setFromUnitVectors(UP, dr.vel.clone().normalize());
+          dummy.quaternion.copy(tmpQ);
+          dummy.scale.set(dr.scale, dr.scale, dr.scale);
+        } else {
+          const k = Math.min(1, dr.t / 0.4);
+          const fade = Math.max(0, 1 - Math.max(0, dr.t - 1.4) / 0.8);
+          dummy.quaternion.identity();
+          dummy.scale.set(
+            (1 + 2.6 * k) * fade,
+            (1.35 - 1.0 * k) * fade,
+            (1 + 2.6 * k) * fade
+          );
+        }
+        dummy.updateMatrix();
+        mesh.setMatrixAt(i, dummy.matrix);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+    }
+  });
+
+  if (TC) {
+    TC.track(ent, group);
+    TC.trackExtra(
+      ent,
+      () => drops.map(dr => ({ pos: dr.pos.clone(), vel: dr.vel.clone(), state: dr.state, t: dr.t, scale: dr.scale })),
+      (s) => {
+        s.forEach((v, i) => {
+          drops[i].pos.copy(v.pos); drops[i].vel.copy(v.vel);
+          drops[i].state = v.state; drops[i].t = v.t; drops[i].scale = v.scale;
+        });
+      }
+    );
+  }
+
+  APP._rainCleanup = () => {
+    try { APP.removeEntity(ent, true); } catch (_) {}
+    try { APP.scene.remove(group); geo.dispose(); mat.dispose(); } catch (_) {}
+  };
+
+  APP.ui && APP.ui.toast && APP.ui.toast('Rain started: touch drops to spread them', 3000);
+  return { ok: true, message: 'Rain started' };
+})();
+@end
+
+@ability: cloth_fall
+@pin: Cloth
+@desc: Drops a realistic cloth (silk, lace, denim) that drapes and falls under gravity. Can be grabbed, dragged, and torn. Freezes with time control.
+@match: cloth | fabric | drape | curtain | banner | tablecloth | sheet
+@code:
+(async function () {
+  const TC = APP._timeCtl;
+  const cmd = (command || '').toLowerCase();
+  const mode = /banner/.test(cmd) ? 'banner' : /table/.test(cmd) ? 'tablecloth' : 'drape';
+  const texture = /lace/.test(cmd) ? 'lace' : /denim/.test(cmd) ? 'denim' : /velvet/.test(cmd) ? 'velvet' : 'silk';
+
+  const spawn = APP.getSpawnPosition(1.4, false);
+  spawn.y += 1.4;
+
+  const cloth = APP.sim && APP.sim.cloth ? APP.sim.cloth({
+    mode,
+    texture,
+    color: 0xe7d9c4,
+    tearable: true,
+    burning: false,
+    target: 'latest',
+    position: spawn.toArray()
+  }) : null;
+
+  if (TC && cloth) TC.hooks.push((on) => { try { cloth.pause && cloth.pause(on); } catch (_) {} });
+
+  APP.ui && APP.ui.toast && APP.ui.toast('Cloth falling', 2500);
+  return { ok: true, message: 'Cloth spawned (' + mode + ', ' + texture + ')' };
+})();
+@end
+
+@ability: voronoi_break
+@pin: Break
+@desc: Breaks a wall with realistic Voronoi fracture. Shard sizes are random and denser near the impact point. Shards get smooth, force-driven velocities that fall off with distance, not an explosion. Cracks show as thin seams, and dust drifts off the break. Shards can be grabbed and dragged, and time control freezes and rewinds them.
+@match: break | shatter | smash | voronoi | breaking | crack wall
+@code:
+(async function () {
+  const TC = APP._timeCtl;
+  const W = 1.6, H = 1.1;
+  const base = APP.getSpawnPosition(1.3, true);
+
+  // Wall orientation: faces the user
+  const Z = new THREE.Vector3(0, 0, 1);
+  const toUser = APP.headFwd.clone().setY(0).normalize().negate();
+  const wallQuat = new THREE.Quaternion().setFromUnitVectors(Z, toUser);
+  const invQuat = wallQuat.clone().invert();
+
+  // Impact point in wall-local 2D space
+  const hitWorld = (APP.hands && APP.hands.right && APP.hands.right.active && APP.hands.right.pos)
+    ? APP.hands.right.pos.clone()
+    : base.clone();
+  const hitLocal = hitWorld.sub(base).applyQuaternion(invQuat);
+  const ix = Math.max(-W / 2, Math.min(W / 2, hitLocal.x));
+  const iy = Math.max(-H / 2, Math.min(H / 2, hitLocal.y));
+
+  // Intact wall
+  const wallMat = new THREE.MeshStandardMaterial({ color: 0xd9d4c8, roughness: 0.9 });
+  const wall = new THREE.Mesh(new THREE.BoxGeometry(W, H, 0.12), wallMat);
+  const wallGroup = new THREE.Group();
+  wallGroup.add(wall);
+  wallGroup.position.copy(base);
+  wallGroup.quaternion.copy(wallQuat);
+  APP.scene.add(wallGroup);
+
+  // Seeds: denser near the impact (smaller shards there)
+  const N = 46;
+  const seeds = [];
+  let guard = 0;
+  while (seeds.length < N && guard++ < 5000) {
+    const x = (Math.random() - 0.5) * W;
+    const y = (Math.random() - 0.5) * H;
+    const dd = Math.hypot(x - ix, y - iy);
+    const accept = 0.25 + 0.75 * (1 - Math.min(1, dd / 0.6));
+    if (Math.random() < accept) seeds.push({ x, y });
+  }
+
+  // Sutherland-Hodgman clip: keep points where a*x + b*y <= c
+  function clip(poly, a, b, c) {
+    const out = [];
+    for (let i = 0; i < poly.length; i++) {
+      const P = poly[i], Q = poly[(i + 1) % poly.length];
+      const dp = a * P.x + b * P.y - c;
+      const dq = a * Q.x + b * Q.y - c;
+      if (dp <= 0) out.push(P);
+      if ((dp < 0 && dq > 0) || (dp > 0 && dq < 0)) {
+        const t = dp / (dp - dq);
+        out.push({ x: P.x + (Q.x - P.x) * t, y: P.y + (Q.y - P.y) * t });
+      }
+    }
+    return out;
+  }
+
+  const bounds = [
+    { x: -W / 2, y: -H / 2 }, { x: W / 2, y: -H / 2 },
+    { x: W / 2, y: H / 2 }, { x: -W / 2, y: H / 2 }
+  ];
+
+  const cells = [];
+  seeds.forEach((si, i) => {
+    let poly = bounds;
+    seeds.forEach((sj, j) => {
+      if (i === j) return;
+      const nx = sj.x - si.x, ny = sj.y - si.y;
+      const mx = (si.x + sj.x) / 2, my = (si.y + sj.y) / 2;
+      poly = clip(poly, nx, ny, nx * mx + ny * my);
+    });
+    if (poly.length >= 3) {
+      // Per-cell vertex jitter gives irregular cracks and gaps
+      cells.push(poly.map(p => ({
+        x: p.x + (Math.random() - 0.5) * 0.012,
+        y: p.y + (Math.random() - 0.5) * 0.012
+      })));
+    }
+  });
+
+  // Build shards
+  const shardMatBase = new THREE.MeshStandardMaterial({ color: 0xe9e4da, roughness: 0.85, metalness: 0 });
+  const seamMat = new THREE.LineBasicMaterial({ color: 0x151515, transparent: true, opacity: 0.55 });
+
+  wallGroup.visible = false;
+  if (APP.removeEntity && wallGroup.userData.ent) APP.removeEntity(wallGroup.userData.ent, true);
+
+  cells.forEach(poly => {
+    let cx = 0, cy = 0;
+    poly.forEach(p => { cx += p.x; cy += p.y; });
+    cx /= poly.length; cy /= poly.length;
+
+    const shape = new THREE.Shape(poly.map(p => new THREE.Vector2(p.x - cx, p.y - cy)));
+    const depth = 0.03 + Math.random() * 0.05;
+    const geo = new THREE.ExtrudeGeometry(shape, {
+      depth, bevelEnabled: true, bevelThickness: 0.004, bevelSize: 0.004, bevelSegments: 2, steps: 1
+    });
+    geo.translate(0, 0, -depth / 2);
+
+    const mat = shardMatBase.clone();
+    mat.color.setRGB(0.82 + Math.random() * 0.12, 0.8 + Math.random() * 0.12, 0.76 + Math.random() * 0.1);
+
+    const g = new THREE.Group();
+    g.add(new THREE.Mesh(geo, mat));
+
+    const seamPts = [];
+    for (let k = 0; k < poly.length; k++) {
+      const a = poly[k], b = poly[(k + 1) % poly.length];
+      seamPts.push(new THREE.Vector3(a.x - cx, a.y - cy, depth / 2 + 0.002));
+      seamPts.push(new THREE.Vector3(b.x - cx, b.y - cy, depth / 2 + 0.002));
+    }
+    g.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(seamPts), seamMat));
+
+    // Place in world: wall-local centroid -> world
+    const centroidLocal = new THREE.Vector3(cx, cy, 0);
+    const worldPos = base.clone().add(centroidLocal.applyQuaternion(wallQuat));
+    g.position.copy(worldPos);
+    g.quaternion.copy(wallQuat);
+
+    // Force falls off with distance from impact: smooth, not explosive
+    const dirLocal = new THREE.Vector3(cx - ix, cy - iy, 0);
+    const dist = dirLocal.length() + 0.05;
+    const falloff = Math.exp(-dist * 2.5);
+    const vLocal = dirLocal.normalize().multiplyScalar(0.45 * falloff)
+      .add(new THREE.Vector3(0, 0, 0.1 * falloff));
+    const vel = vLocal.applyQuaternion(wallQuat);
+    const spin = new THREE.Vector3(
+      (Math.random() - 0.5) * 1.2 * falloff,
+      (Math.random() - 0.5) * 1.2 * falloff,
+      (Math.random() - 0.5) * 1.2 * falloff
+    );
+
+    const ent = APP.registerEntity(g, {
+      name: 'Shard',
+      category: 'object',
+      grabbable: true,
+      holdable: false,
+      physics: { enabled: true, gravity: true, bounce: 0.2, friction: 0.7, vel },
+      onUpdate: (dt) => {
+        if (TC && TC.frozen) return;
+        const d = Math.min(0.05, dt);
+        g.rotation.x += spin.x * d;
+        g.rotation.y += spin.y * d;
+        g.rotation.z += spin.z * d;
+      }
+    });
+    APP.scene.add(g);
+    if (TC) TC.track(ent, g);
+  });
+
+  // Dust: drifting particles from the impact point
+  const DUST = 350;
+  const dustPos = new Float32Array(DUST * 3);
+  const dustVel = [];
+  const dustLife = new Float32Array(DUST);
+  for (let i = 0; i < DUST; i++) {
+    const hp = base.clone().add(new THREE.Vector3(ix, iy, 0).applyQuaternion(wallQuat));
+    dustPos[i * 3] = hp.x; dustPos[i * 3 + 1] = hp.y; dustPos[i * 3 + 2] = hp.z;
+    dustVel.push(new THREE.Vector3((Math.random() - 0.5) * 0.4, Math.random() * 0.2, (Math.random() - 0.5) * 0.4));
+    dustLife[i] = 4 + Math.random() * 2;
+  }
+  const dustGeo = new THREE.BufferGeometry();
+  dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPos, 3));
+  const dustPts = new THREE.Points(dustGeo, new THREE.PointsMaterial({
+    color: 0xd8d2c6, size: 0.006, sizeAttenuation: true, transparent: true, opacity: 0.6, depthWrite: false
+  }));
+  const dustGroup = new THREE.Group();
+  dustGroup.add(dustPts);
+  APP.scene.add(dustGroup);
+
+  const dustEnt = APP.registerEntity(dustGroup, {
+    name: 'Dust',
+    category: 'effect',
+    grabbable: false,
+    physics: { enabled: false },
+    onUpdate: (dt) => {
+      if (TC && TC.frozen && TC.mode !== 'rewind') return;
+      const d = Math.min(0.05, dt);
+      for (let i = 0; i < DUST; i++) {
+        if (dustLife[i] <= 0) continue;
+        dustLife[i] -= d;
+        const v = dustVel[i];
+        v.multiplyScalar(0.985);
+        v.y -= 0.02 * d * 60 * 0.1;
+        dustPos[i * 3] += v.x * d;
+        dustPos[i * 3 + 1] += v.y * d;
+        dustPos[i * 3 + 2] += v.z * d;
+      }
+      dustGeo.attributes.position.needsUpdate = true;
+      dustPts.material.opacity = Math.max(0, Math.min(0.6, dustLife.reduce((a, b) => a + b, 0) / DUST / 3));
+    }
+  });
+  if (TC) {
+    TC.track(dustEnt, dustGroup);
+    TC.trackExtra(
+      dustEnt,
+      () => ({ p: Array.from(dustPos), v: dustVel.map(x => x.clone()), l: Array.from(dustLife) }),
+      (s) => {
+        dustPos.set(s.p);
+        s.v.forEach((x, i) => dustVel[i].copy(x));
+        dustLife.set(s.l);
+        dustGeo.attributes.position.needsUpdate = true;
+      }
+    );
+  }
+
+  APP.ui && APP.ui.toast && APP.ui.toast('Wall broken: ' + cells.length + ' shards', 3000);
+  return { ok: true, message: 'Voronoi break created with ' + cells.length + ' shards' };
+})();
+@end
