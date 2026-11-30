@@ -1,14 +1,17 @@
 # ======================================================================
-# instruction2.txt — 360° LDI Spatial Panorama & Depth Map Reconstructor
-# Integrates with NexusXR index.html + toolbar.txt (WebXR 6DoF + Desktop)
+# instruction2.txt — 360° LDI Photo & Video Depth Reconstructor
+#   • Watertight Smooth Geometry + GPU Edge-Crossfade (No Empty Curves)
+#   • Supports 360° Images, 360° Videos + Depth Videos, & Top/Bot / SBS
+#   • Full visual.txt PBR Lighting, Shadows, GI, Bokeh & Tone-Mapping
+#   • Real-Time O(1) Spherical-Depth Physics Collisions for All Objects
 # ======================================================================
 
 @ability: pano_6dof_studio
 @autorun
 @pin: 360° Spatial Pano
-@label: 360° Depth Panorama
-@desc: Reconstructs a 2-layer LDI 6DoF 360° environment from an uploaded panorama and depth map with sub-pixel edge matting and Pull-Push background inpainting.
-@match: panorama | depth map | 360 photo | spatial scene | 6dof | بانوراما | خريطة العمق
+@label: 360° Photo/Video Depth
+@desc: Reconstructs a smooth, collision-enabled, lit & shadowed 6DoF 360° environment from a 360° photo or video and its depth map.
+@match: panorama | depth map | 360 photo | 360 video | spatial scene | 6dof | بانوراما | فيديو 360 | خريطة العمق
 @code:
 (function () {
   const APP = window.APP || (window.APP = {});
@@ -20,31 +23,47 @@
   }
 
   // --------------------------------------------------------------------
-  // 1. STATE & ROOT GROUP
+  // 1. STATE, COLLISION BUFFER & ROOT GROUP
   // --------------------------------------------------------------------
   const root = new THREE.Group();
   root.name = 'NXR_PANO_LDI_WORLD';
   root.visible = false;
   APP.scene.add(root);
 
+  const COL_W = 128, COL_H = 64;
+  const colDepthBuf = new Float32Array(COL_W * COL_H);
+  const colCanvas = document.createElement('canvas');
+  colCanvas.width = COL_W; colCanvas.height = COL_H;
+  const colCtx = colCanvas.getContext('2d', { willReadFrequently: true });
+
   const state = {
-    panoImage: null,
-    depthImage: null,
+    panoSource: null,
+    depthSource: null,
+    isPanoVideo: false,
+    isDepthVideo: false,
+    panoVideoUrl: null,
+    depthVideoUrl: null,
+    layout: 'separate', // 'separate' | 'tb' | 'sbs'
+
     hasScene: false,
     visible: false,
     quality: 'med',
     depthIntensity: 1.0,
     depthGamma: 1.0,
     worldScale: 1.0,
+    floorOffset: 0.0,
+    smoothPasses: 3,
+    litMix: 0.72,
+
     useLdi: true,
-    usePixelCut: true,
-    smoothDepth: true,
-    crevicePop: true,
     invertDepth: false,
+    collisionEnabled: true,
     showWireframe: false,
     autoSway: false,
     swayPhase: 0,
-    anchorPos: new THREE.Vector3(0, 1.55, 0)
+    anchorPos: new THREE.Vector3(0, 1.55, 0),
+    lastColVideoSync: 0,
+    videoMuted: true
   };
 
   const QUALITY_PRESETS = {
@@ -53,7 +72,13 @@
     high: { segW: 360, segH: 180 }
   };
 
-  // Offscreen canvases for POT textures, bilateral smoothing & LDI inpainting
+  // Video elements
+  const panoVideoEl = document.createElement('video');
+  panoVideoEl.playsInline = true; panoVideoEl.loop = true; panoVideoEl.muted = true; panoVideoEl.crossOrigin = 'anonymous';
+  const depthVideoEl = document.createElement('video');
+  depthVideoEl.playsInline = true; depthVideoEl.loop = true; depthVideoEl.muted = true; depthVideoEl.crossOrigin = 'anonymous';
+
+  // Offscreen canvases
   const uploadCanvas = document.createElement('canvas');
   const uploadCtx = uploadCanvas.getContext('2d');
   const depthProcCanvas = document.createElement('canvas');
@@ -61,225 +86,265 @@
   const bgCanvas = document.createElement('canvas');
   const bgCtx = bgCanvas.getContext('2d', { willReadFrequently: true });
 
-  const makeBlankCanvasTex = () => {
-    const c = document.createElement('canvas');
-    c.width = 2; c.height = 2;
+  const makeBlankTex = (isColor) => {
+    const c = document.createElement('canvas'); c.width = 2; c.height = 2;
     const tx = new THREE.CanvasTexture(c);
-    tx.wrapS = THREE.RepeatWrapping;
-    tx.wrapT = THREE.ClampToEdgeWrapping;
+    tx.wrapS = THREE.RepeatWrapping; tx.wrapT = THREE.ClampToEdgeWrapping;
     tx.flipY = false;
-    tx.colorSpace = THREE.NoColorSpace;
+    tx.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
     return tx;
   };
 
-  const panoTex = makeBlankCanvasTex();
-  const bgPanoTex = makeBlankCanvasTex();
-  const depthTex = makeBlankCanvasTex();
+  let panoTex = makeBlankTex(true);
+  let bgPanoTex = makeBlankTex(true);
+  let depthTex = makeBlankTex(false);
   const maxAniso = Math.min(8, APP.renderer.capabilities?.getMaxAnisotropy?.() || 1);
 
   // --------------------------------------------------------------------
-  // 2. SHADERS (Three.js WebXR Stereo Native + Sub-Pixel Edge Matting)
+  // 2. LIT PBR MATERIAL (Fully Compatible with visual.txt Realism!)
   // --------------------------------------------------------------------
-  const LDI_VS = `
-    attribute float aDepth;
-    attribute float aEdgeFlag;
+  const customUniforms = {
+    uBgTex: { value: bgPanoTex },
+    uDepthTex: { value: depthTex },
+    uPanoUvRect: { value: new THREE.Vector4(0, 0, 1, 1) },
+    uDepthUvRect: { value: new THREE.Vector4(0, 0, 1, 1) },
+    uDepthTexel: { value: new THREE.Vector2(1 / 512, 1 / 256) },
+    uNearRadius: { value: 1.45 },
+    uFarRadius: { value: 60.0 },
+    uDepthGamma: { value: 1.0 },
+    uWorldScale: { value: 1.0 },
+    uVideoMode: { value: 0.0 },
+    uInvertDepth: { value: 0.0 },
+    uUseLdiMix: { value: 1.0 },
+    uLitMix: { value: 0.72 }
+  };
 
-    uniform float uNearRadius;
-    uniform float uFarRadius;
-    uniform float uDepthGamma;
-    uniform float uBgScale;
-    uniform float uWorldScale;
-
-    varying vec2 vUv;
-    varying float vDepth;
-    varying float vEdgeFlag;
-    varying float vDistFactor;
-
-    void main() {
-      float d = pow(clamp(aDepth, 0.0, 1.0), uDepthGamma);
-      float invFar = 1.0 / max(uFarRadius, 0.5);
-      float invNear = 1.0 / max(uNearRadius, 0.35);
-      float r = ((1.0 / mix(invFar, invNear, d)) * uBgScale) * uWorldScale;
-      if (uBgScale > 1.001) r += 0.15 * uWorldScale;
-
-      vec3 worldPos = position * r;
-      gl_Position = projectionMatrix * modelViewMatrix * vec4(worldPos, 1.0);
-      vUv = uv;
-      vDepth = aDepth;
-      vEdgeFlag = aEdgeFlag;
-      vDistFactor = clamp((r - 20.0 * uWorldScale) / (45.0 * uWorldScale), 0.0, 1.0);
-    }
-  `;
-
-  const LDI_FS = `
-    uniform sampler2D uPanoTex;
-    uniform sampler2D uDepthTex;
-    uniform float uWireframeMode;
-    uniform float uUsePixelCut;
-    uniform float uCrevicePop;
-    uniform float uHazeStrength;
-
-    varying vec2 vUv;
-    varying float vDepth;
-    varying float vEdgeFlag;
-    varying float vDistFactor;
-
-    void main() {
-      if (uWireframeMode > 0.5) {
-        gl_FragColor = vec4(0.0, 0.94, 0.70, 0.72);
-        return;
-      }
-
-      vec4 col = texture2D(uPanoTex, vUv);
-      vec4 dSample = texture2D(uDepthTex, vUv);
-
-      if (uUsePixelCut > 0.5 && vEdgeFlag > 0.10) {
-        float dPix = dSample.r;
-        float alpha = smoothstep(vDepth - 0.068, vDepth - 0.015, dPix);
-        if (alpha < 0.04) discard;
-        col.a *= alpha;
-      }
-
-      if (uCrevicePop > 0.5) {
-        float relief = (dSample.g - 0.5) * 0.18;
-        col.rgb *= (1.0 + relief);
-      }
-
-      vec3 hazeCol = vec3(0.72, 0.84, 0.97);
-      col.rgb = mix(col.rgb, hazeCol, vDistFactor * uHazeStrength);
-      gl_FragColor = col;
-    }
-  `;
-
-  const bgGeo = new THREE.BufferGeometry();
   const fgGeo = new THREE.BufferGeometry();
   const fgWireGeo = new THREE.BufferGeometry();
 
-  let fullTriIndices = null;
-  let apronTriIndices = null;
-
-  const bgMat = new THREE.ShaderMaterial({
-    vertexShader: LDI_VS,
-    fragmentShader: LDI_FS,
-    side: THREE.DoubleSide,
-    transparent: false,
-    depthWrite: true,
-    depthTest: true,
-    uniforms: {
-      uPanoTex: { value: bgPanoTex },
-      uDepthTex: { value: depthTex },
-      uNearRadius: { value: 1.45 },
-      uFarRadius: { value: 60.0 },
-      uDepthGamma: { value: 1.0 },
-      uBgScale: { value: 1.04 },
-      uWorldScale: { value: 1.0 },
-      uWireframeMode: { value: 0.0 },
-      uUsePixelCut: { value: 0.0 },
-      uCrevicePop: { value: 0.0 },
-      uHazeStrength: { value: 0.05 }
-    }
+  const fgMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: panoTex,
+    roughness: 0.88,
+    metalness: 0.0,
+    envMapIntensity: 0.32,
+    side: THREE.DoubleSide
   });
 
-  const fgMat = new THREE.ShaderMaterial({
-    vertexShader: LDI_VS,
-    fragmentShader: LDI_FS,
-    side: THREE.DoubleSide,
-    transparent: true,
-    depthWrite: true,
-    depthTest: true,
-    uniforms: {
-      uPanoTex: { value: panoTex },
-      uDepthTex: { value: depthTex },
-      uNearRadius: { value: 1.45 },
-      uFarRadius: { value: 60.0 },
-      uDepthGamma: { value: 1.0 },
-      uBgScale: { value: 1.0 },
-      uWorldScale: { value: 1.0 },
-      uWireframeMode: { value: 0.0 },
-      uUsePixelCut: { value: 1.0 },
-      uCrevicePop: { value: 1.0 },
-      uHazeStrength: { value: 0.05 }
-    }
-  });
+  fgMat.customProgramCacheKey = () => 'nxr_pano_ldi_pbr_v3';
+  fgMat.onBeforeCompile = function (shader) {
+    Object.assign(shader.uniforms, customUniforms);
+
+    const vCommon = [
+      '#include <common>',
+      'attribute float aDepth;',
+      'attribute float aEdgeFlag;',
+      'uniform sampler2D uDepthTex;',
+      'uniform vec4 uPanoUvRect;',
+      'uniform vec4 uDepthUvRect;',
+      'uniform vec2 uDepthTexel;',
+      'uniform float uNearRadius;',
+      'uniform float uFarRadius;',
+      'uniform float uDepthGamma;',
+      'uniform float uWorldScale;',
+      'uniform float uVideoMode;',
+      'uniform float uInvertDepth;',
+      'varying vec2 vPanoUv;',
+      'varying vec2 vDepthSampleUv;',
+      'varying float vPanoDepth;',
+      'varying float vPanoEdge;',
+      '',
+      'float nxrReadRawD(vec2 uvEq) {',
+      '  vec2 duv = vec2(fract(uvEq.x), clamp(uvEq.y, 0.001, 0.999));',
+      '  duv = uDepthUvRect.xy + duv * uDepthUvRect.zw;',
+      '  float d = texture2D(uDepthTex, duv).r;',
+      '  d = mix(d, 1.0 - d, uInvertDepth);',
+      '  if (d < 0.025) d = 0.0;',
+      '  return d;',
+      '}',
+      'float nxrSmoothVideoD(vec2 uvEq, out float edgeScore) {',
+      '  vec2 tx = uDepthTexel * 1.5;',
+      '  float c = nxrReadRawD(uvEq);',
+      '  float l = nxrReadRawD(uvEq - vec2(tx.x, 0.0));',
+      '  float r = nxrReadRawD(uvEq + vec2(tx.x, 0.0));',
+      '  float u = nxrReadRawD(uvEq - vec2(0.0, tx.y));',
+      '  float dn = nxrReadRawD(uvEq + vec2(0.0, tx.y));',
+      '  float dMax = max(c, max(max(l, r), max(u, dn)));',
+      '  float dMin = min(c, min(min(l, r), min(u, dn)));',
+      '  edgeScore = clamp((dMax - dMin) * 8.0, 0.0, 1.0);',
+      '  float wl = exp(-pow((l - c) / 0.065, 2.0));',
+      '  float wr = exp(-pow((r - c) / 0.065, 2.0));',
+      '  float wu = exp(-pow((u - c) / 0.065, 2.0));',
+      '  float wd = exp(-pow((dn - c) / 0.065, 2.0));',
+      '  return (c + l*wl + r*wr + u*wu + dn*wd) / (1.0 + wl + wr + wu + wd);',
+      '}',
+      'float nxrRadiusFromD(float d) {',
+      '  float dg = pow(clamp(d, 0.0, 1.0), uDepthGamma);',
+      '  float invFar = 1.0 / max(uFarRadius, 0.5);',
+      '  float invNear = 1.0 / max(uNearRadius, 0.35);',
+      '  return (1.0 / mix(invFar, invNear, dg)) * uWorldScale;',
+      '}',
+      'vec3 nxrSpherePos(vec2 uvEq, float rad) {',
+      '  float phi = (uvEq.x - 0.5) * 6.28318530718;',
+      '  float theta = (0.5 - clamp(uvEq.y, 0.001, 0.999)) * 3.14159265359;',
+      '  float ct = cos(theta);',
+      '  return vec3(ct * sin(phi), sin(theta), -ct * cos(phi)) * rad;',
+      '}'
+    ].join('\n');
+
+    const vBeginNorm = [
+      '#include <beginnormal_vertex>',
+      'float nxrEdgeVal = aEdgeFlag;',
+      'float nxrD = aDepth;',
+      'if (uVideoMode > 0.5) {',
+      '  nxrD = nxrSmoothVideoD(uv, nxrEdgeVal);',
+      '}',
+      'float nxrR = nxrRadiusFromD(nxrD);',
+      // Finite-difference displaced 3D surface normal pointing inward toward camera
+      'float epsU = 0.0045, epsV = 0.0085;',
+      'float dR = (uVideoMode > 0.5) ? nxrReadRawD(uv + vec2(epsU, 0.0)) : texture2D(uDepthTex, uDepthUvRect.xy + vec2(fract(uv.x + epsU), uv.y) * uDepthUvRect.zw).r;',
+      'float dL = (uVideoMode > 0.5) ? nxrReadRawD(uv - vec2(epsU, 0.0)) : texture2D(uDepthTex, uDepthUvRect.xy + vec2(fract(uv.x - epsU), uv.y) * uDepthUvRect.zw).r;',
+      'float dDn = (uVideoMode > 0.5) ? nxrReadRawD(uv + vec2(0.0, epsV)) : texture2D(uDepthTex, uDepthUvRect.xy + vec2(uv.x, clamp(uv.y + epsV, 0.001, 0.999)) * uDepthUvRect.zw).r;',
+      'float dUp = (uVideoMode > 0.5) ? nxrReadRawD(uv - vec2(0.0, epsV)) : texture2D(uDepthTex, uDepthUvRect.xy + vec2(uv.x, clamp(uv.y - epsV, 0.001, 0.999)) * uDepthUvRect.zw).r;',
+      'vec3 pU = nxrSpherePos(uv + vec2(epsU, 0.0), nxrRadiusFromD(dR)) - nxrSpherePos(uv - vec2(epsU, 0.0), nxrRadiusFromD(dL));',
+      'vec3 pV = nxrSpherePos(uv + vec2(0.0, epsV), nxrRadiusFromD(dDn)) - nxrSpherePos(uv - vec2(0.0, epsV), nxrRadiusFromD(dUp));',
+      'vec3 calcNorm = cross(pV, pU);',
+      'objectNormal = (length(calcNorm) > 1e-5) ? normalize(calcNorm) : -normalize(position);'
+    ].join('\n');
+
+    const vBeginVert = [
+      '#include <begin_vertex>',
+      'transformed = position * nxrR;',
+      'vPanoUv = uPanoUvRect.xy + uv * uPanoUvRect.zw;',
+      'vDepthSampleUv = uDepthUvRect.xy + uv * uDepthUvRect.zw;',
+      'vPanoDepth = nxrD;',
+      'vPanoEdge = nxrEdgeVal;'
+    ].join('\n');
+
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', vCommon)
+      .replace('#include <beginnormal_vertex>', vBeginNorm)
+      .replace('#include <begin_vertex>', vBeginVert);
+
+    const fCommon = [
+      '#include <common>',
+      'uniform sampler2D uBgTex;',
+      'uniform sampler2D uDepthTex;',
+      'uniform vec4 uPanoUvRect;',
+      'uniform vec4 uDepthUvRect;',
+      'uniform vec2 uDepthTexel;',
+      'uniform float uVideoMode;',
+      'uniform float uInvertDepth;',
+      'uniform float uUseLdiMix;',
+      'uniform float uLitMix;',
+      'varying vec2 vPanoUv;',
+      'varying vec2 vDepthSampleUv;',
+      'varying float vPanoDepth;',
+      'varying float vPanoEdge;',
+      'vec3 nxrPhotoBase = vec3(0.0);'
+    ].join('\n');
+
+    const fMapHook = [
+      '#ifdef USE_MAP',
+      '  vec4 sampledPano = texture2D(map, vPanoUv);',
+      '  if (uUseLdiMix > 0.5 && vPanoEdge > 0.08) {',
+      '    float dPix = texture2D(uDepthTex, vDepthSampleUv).r;',
+      '    if (uVideoMode > 0.5) {',
+      '      dPix = mix(dPix, 1.0 - dPix, uInvertDepth);',
+      '      if (dPix < 0.025) dPix = 0.0;',
+      '    }',
+      '    float stretch = 1.0 - smoothstep(vPanoDepth - 0.075, vPanoDepth - 0.015, dPix);',
+      '    if (stretch > 0.01) {',
+      '      vec4 bgCol;',
+      '      if (uVideoMode < 0.5) {',
+      '        bgCol = texture2D(uBgTex, vPanoUv);',
+      '      } else {',
+      // Real-time GPU far-neighbor background inpaint lookup for 360 videos
+      '        vec2 stepD = uDepthTexel * 3.0 * uDepthUvRect.zw;',
+      '        vec2 stepP = uDepthTexel * 3.0 * uPanoUvRect.zw;',
+      '        float d0 = texture2D(uDepthTex, vDepthSampleUv + vec2(stepD.x, 0.0)).r;',
+      '        float d1 = texture2D(uDepthTex, vDepthSampleUv - vec2(stepD.x, 0.0)).r;',
+      '        float d2 = texture2D(uDepthTex, vDepthSampleUv + vec2(0.0, stepD.y)).r;',
+      '        float d3 = texture2D(uDepthTex, vDepthSampleUv - vec2(0.0, stepD.y)).r;',
+      '        if (uInvertDepth > 0.5) { d0 = 1.0 - d0; d1 = 1.0 - d1; d2 = 1.0 - d2; d3 = 1.0 - d3; }',
+      '        vec2 bestOff = vec2(stepP.x, 0.0); float minD = d0;',
+      '        if (d1 < minD) { minD = d1; bestOff = vec2(-stepP.x, 0.0); }',
+      '        if (d2 < minD) { minD = d2; bestOff = vec2(0.0, stepP.y); }',
+      '        if (d3 < minD) { minD = d3; bestOff = vec2(0.0, -stepP.y); }',
+      '        bgCol = texture2D(map, vPanoUv + bestOff);',
+      '      }',
+      '      sampledPano = mix(sampledPano, bgCol, stretch);',
+      '    }',
+      '  }',
+      '  nxrPhotoBase = sampledPano.rgb;',
+      '  diffuseColor *= sampledPano;',
+      '#endif'
+    ].join('\n');
+
+    const fEmissiveHook = [
+      '#include <emissivemap_fragment>',
+      'totalEmissiveRadiance += nxrPhotoBase * (1.0 - uLitMix * 0.68);',
+      'diffuseColor.rgb *= (uLitMix * 0.78);'
+    ].join('\n');
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', fCommon)
+      .replace('#include <map_fragment>', fMapHook)
+      .replace('#include <emissivemap_fragment>', fEmissiveHook);
+  };
 
   const wireMat = new THREE.ShaderMaterial({
-    vertexShader: LDI_VS,
-    fragmentShader: LDI_FS,
-    transparent: true,
-    depthTest: true,
-    depthWrite: false,
+    vertexShader: [
+      'attribute float aDepth;',
+      'uniform sampler2D uDepthTex; uniform vec4 uDepthUvRect; uniform float uNearRadius; uniform float uFarRadius;',
+      'uniform float uDepthGamma; uniform float uWorldScale; uniform float uVideoMode; uniform float uInvertDepth;',
+      'void main() {',
+      '  float d = (uVideoMode > 0.5) ? mix(texture2D(uDepthTex, uDepthUvRect.xy + uv * uDepthUvRect.zw).r, 1.0 - texture2D(uDepthTex, uDepthUvRect.xy + uv * uDepthUvRect.zw).r, uInvertDepth) : aDepth;',
+      '  float dg = pow(clamp(d, 0.0, 1.0), uDepthGamma);',
+      '  float r = (1.0 / mix(1.0 / max(uFarRadius, 0.5), 1.0 / max(uNearRadius, 0.35), dg)) * uWorldScale * 0.997;',
+      '  gl_Position = projectionMatrix * modelViewMatrix * vec4(position * r, 1.0);',
+      '}'
+    ].join('\n'),
+    fragmentShader: 'void main(){ gl_FragColor = vec4(0.0, 0.94, 0.70, 0.65); }',
+    transparent: true, depthWrite: false,
     uniforms: {
-      uPanoTex: { value: panoTex },
-      uDepthTex: { value: depthTex },
-      uNearRadius: { value: 1.45 },
-      uFarRadius: { value: 60.0 },
-      uDepthGamma: { value: 1.0 },
-      uBgScale: { value: 0.998 },
-      uWorldScale: { value: 1.0 },
-      uWireframeMode: { value: 1.0 },
-      uUsePixelCut: { value: 0.0 },
-      uCrevicePop: { value: 0.0 },
-      uHazeStrength: { value: 0.0 }
+      uDepthTex: customUniforms.uDepthTex, uDepthUvRect: customUniforms.uDepthUvRect,
+      uNearRadius: customUniforms.uNearRadius, uFarRadius: customUniforms.uFarRadius,
+      uDepthGamma: customUniforms.uDepthGamma, uWorldScale: customUniforms.uWorldScale,
+      uVideoMode: customUniforms.uVideoMode, uInvertDepth: customUniforms.uInvertDepth
     }
   });
-
-  const bgMesh = new THREE.Mesh(bgGeo, bgMat);
-  bgMesh.frustumCulled = false;
-  bgMesh.renderOrder = -10;
-  bgMesh.userData.skipRealism = true;
 
   const fgMesh = new THREE.Mesh(fgGeo, fgMat);
   fgMesh.frustumCulled = false;
+  fgMesh.castShadow = true;
+  fgMesh.receiveShadow = true;
   fgMesh.renderOrder = -9;
-  fgMesh.userData.skipRealism = true;
 
   const wireMesh = new THREE.LineSegments(fgWireGeo, wireMat);
   wireMesh.frustumCulled = false;
-  wireMesh.renderOrder = -8;
   wireMesh.visible = false;
   wireMesh.userData.skipRealism = true;
 
-  root.add(bgMesh, fgMesh, wireMesh);
+  root.add(fgMesh, wireMesh);
 
   // --------------------------------------------------------------------
-  // 3. IMAGE PROCESSING (POT Mipmaps, Bilateral Filter, Pull-Push LDI)
+  // 3. SMOOTH BILATERAL + CURVATURE RELAXATION & PULL-PUSH LDI
   // --------------------------------------------------------------------
-  function uploadPanoramaTexture(img) {
-    const rawW = img.naturalWidth || img.width || 1024;
-    const maxCap = Math.min(4096, APP.renderer.capabilities?.maxTextureSize || 4096);
-    const targetW = (rawW >= 3000 && maxCap >= 4096) ? 4096 : (rawW >= 1400 ? 2048 : 1024);
-    const targetH = targetW / 2;
-
-    uploadCanvas.width = targetW;
-    uploadCanvas.height = targetH;
-    uploadCtx.imageSmoothingEnabled = true;
-    uploadCtx.drawImage(img, 0, 0, targetW, targetH);
-
-    panoTex.image = uploadCanvas;
-    panoTex.wrapS = THREE.RepeatWrapping;
-    panoTex.wrapT = THREE.ClampToEdgeWrapping;
-    panoTex.minFilter = THREE.LinearMipmapLinearFilter;
-    panoTex.magFilter = THREE.LinearFilter;
-    panoTex.generateMipmaps = true;
-    panoTex.flipY = false;
-    panoTex.anisotropy = maxAniso;
-    panoTex.colorSpace = THREE.NoColorSpace;
-    panoTex.needsUpdate = true;
-  }
-
-  function bilateralSmooth2D(src, W, H, sigmaR, passes) {
+  function bilateralAndLaplacianSmooth(src, W, H, sigmaR, passes) {
     let cur = new Float32Array(src);
     const tmp = new Float32Array(W * H);
     const inv2Sr2 = 1.0 / (2.0 * sigmaR * sigmaR);
-    const weights = [1.0, 0.72, 0.35];
+    const weights = [1.0, 0.85, 0.58, 0.32, 0.14];
 
     for (let p = 0; p < passes; p++) {
+      // Wide 9-tap separable edge-preserving bilateral filter
       for (let y = 0; y < H; y++) {
         const row = y * W;
         for (let x = 0; x < W; x++) {
           const c = cur[row + x];
           let sum = c, wSum = 1.0;
-          for (let k = 1; k <= 2; k++) {
+          for (let k = 1; k <= 4; k++) {
             const xL = (x - k + W) % W, xR = (x + k) % W;
             const vL = cur[row + xL], vR = cur[row + xR];
             const dL = vL - c, dR = vR - c;
@@ -295,7 +360,7 @@
         for (let x = 0; x < W; x++) {
           const c = tmp[y * W + x];
           let sum = c, wSum = 1.0;
-          for (let k = 1; k <= 2; k++) {
+          for (let k = 1; k <= 4; k++) {
             const yU = Math.max(0, y - k), yD = Math.min(H - 1, y + k);
             const vU = tmp[yU * W + x], vD = tmp[yD * W + x];
             const dU = vU - c, dD = vD - c;
@@ -311,131 +376,85 @@
     return cur;
   }
 
-  function buildLdiBackgroundLayer(depthFloat, W, H) {
+  function buildInpaintedBackgroundTex(srcMedia, uvRect, depthFloat, W, H) {
     bgCanvas.width = W; bgCanvas.height = H;
-    bgCtx.drawImage(state.panoImage, 0, 0, W, H);
+    const sw = srcMedia.videoWidth || srcMedia.naturalWidth || srcMedia.width || W;
+    const sh = srcMedia.videoHeight || srcMedia.naturalHeight || srcMedia.height || H;
+    bgCtx.drawImage(srcMedia, uvRect[0] * sw, uvRect[1] * sh, uvRect[2] * sw, uvRect[3] * sh, 0, 0, W, H);
     const imgData = bgCtx.getImageData(0, 0, W, H);
     const px = imgData.data;
 
-    const minH = new Float32Array(W * H);
-    const min2D = new Float32Array(W * H);
-    const rad = 5;
+    const minH = new Float32Array(W * H), min2D = new Float32Array(W * H), rad = 6;
     for (let y = 0; y < H; y++) {
       const row = y * W;
       for (let x = 0; x < W; x++) {
         let m = depthFloat[row + x];
-        for (let dx = -rad; dx <= rad; dx++) {
-          const v = depthFloat[row + ((x + dx + W) % W)];
-          if (v < m) m = v;
-        }
+        for (let dx = -rad; dx <= rad; dx++) { const v = depthFloat[row + ((x + dx + W) % W)]; if (v < m) m = v; }
         minH[row + x] = m;
       }
     }
     for (let y = 0; y < H; y++) {
       for (let x = 0; x < W; x++) {
         let m = minH[y * W + x];
-        for (let dy = -rad; dy <= rad; dy++) {
-          const yy = Math.max(0, Math.min(H - 1, y + dy));
-          const v = minH[yy * W + x];
-          if (v < m) m = v;
-        }
+        for (let dy = -rad; dy <= rad; dy++) { const yy = Math.max(0, Math.min(H - 1, y + dy)); const v = minH[yy * W + x]; if (v < m) m = v; }
         min2D[y * W + x] = m;
       }
     }
 
     const levels = [];
     let lw = W, lh = H;
-    const r0 = new Float32Array(W * H), g0 = new Float32Array(W * H), b0 = new Float32Array(W * H);
-    const d0 = new Float32Array(W * H), a0 = new Float32Array(W * H);
-    let gSumR = 0, gSumG = 0, gSumB = 0, gSumD = 0, gCnt = 0;
-
+    const r0 = new Float32Array(W * H), g0 = new Float32Array(W * H), b0 = new Float32Array(W * H), a0 = new Float32Array(W * H);
+    let gSR = 0, gSG = 0, gSB = 0, gCnt = 0;
     for (let i = 0; i < W * H; i++) {
-      const isOcc = (depthFloat[i] - min2D[i]) > 0.045;
-      if (!isOcc) {
-        const rv = px[i * 4], gv = px[i * 4 + 1], bv = px[i * 4 + 2], dv = depthFloat[i];
-        r0[i] = rv; g0[i] = gv; b0[i] = bv; d0[i] = dv; a0[i] = 1.0;
-        gSumR += rv; gSumG += gv; gSumB += bv; gSumD += dv; gCnt++;
-      } else a0[i] = 0.0;
+      if ((depthFloat[i] - min2D[i]) <= 0.04) {
+        r0[i] = px[i * 4]; g0[i] = px[i * 4 + 1]; b0[i] = px[i * 4 + 2]; a0[i] = 1.0;
+        gSR += r0[i]; gSG += g0[i]; gSB += b0[i]; gCnt++;
+      }
     }
-
-    const fbR = gCnt ? gSumR / gCnt : 120, fbG = gCnt ? gSumG / gCnt : 150;
-    const fbB = gCnt ? gSumB / gCnt : 190, fbD = gCnt ? gSumD / gCnt : 0.0;
-    levels.push({ w: lw, h: lh, r: r0, g: g0, b: b0, d: d0, a: a0 });
+    const fbR = gCnt ? gSR / gCnt : 120, fbG = gCnt ? gSG / gCnt : 150, fbB = gCnt ? gSB / gCnt : 190;
+    levels.push({ w: lw, h: lh, r: r0, g: g0, b: b0, a: a0 });
 
     while (lw > 2 && lh > 2) {
-      const prev = levels[levels.length - 1];
-      const nw = lw >> 1, nh = lh >> 1;
-      const nr = new Float32Array(nw * nh), ng = new Float32Array(nw * nh), nb = new Float32Array(nw * nh);
-      const nd = new Float32Array(nw * nh), na = new Float32Array(nw * nh);
+      const prev = levels[levels.length - 1], nw = lw >> 1, nh = lh >> 1;
+      const nr = new Float32Array(nw * nh), ng = new Float32Array(nw * nh), nb = new Float32Array(nw * nh), na = new Float32Array(nw * nh);
       for (let y = 0; y < nh; y++) {
         for (let x = 0; x < nw; x++) {
-          const x0 = x * 2, y0 = y * 2;
-          const ids = [y0 * lw + x0, y0 * lw + x0 + 1, (y0 + 1) * lw + x0, (y0 + 1) * lw + x0 + 1];
-          let sr = 0, sg = 0, sb = 0, sd = 0, sw = 0;
-          for (let k = 0; k < 4; k++) {
-            const id = ids[k], w = prev.a[id];
-            if (w > 0) { sr += prev.r[id] * w; sg += prev.g[id] * w; sb += prev.b[id] * w; sd += prev.d[id] * w; sw += w; }
-          }
+          const x0 = x * 2, y0 = y * 2, ids = [y0 * lw + x0, y0 * lw + x0 + 1, (y0 + 1) * lw + x0, (y0 + 1) * lw + x0 + 1];
+          let sr = 0, sg = 0, sb = 0, sw = 0;
+          for (let k = 0; k < 4; k++) { const id = ids[k], w = prev.a[id]; if (w > 0) { sr += prev.r[id] * w; sg += prev.g[id] * w; sb += prev.b[id] * w; sw += w; } }
           const o = y * nw + x;
-          if (sw > 0) { nr[o] = sr / sw; ng[o] = sg / sw; nb[o] = sb / sw; nd[o] = sd / sw; na[o] = Math.min(1.0, sw * 0.25); }
+          if (sw > 0) { nr[o] = sr / sw; ng[o] = sg / sw; nb[o] = sb / sw; na[o] = Math.min(1.0, sw * 0.25); }
         }
       }
-      levels.push({ w: nw, h: nh, r: nr, g: ng, b: nb, d: nd, a: na });
+      levels.push({ w: nw, h: nh, r: nr, g: ng, b: nb, a: na });
       lw = nw; lh = nh;
     }
 
     const coarsest = levels[levels.length - 1];
     for (let i = 0; i < coarsest.w * coarsest.h; i++) {
-      if (coarsest.a[i] <= 0.001) {
-        coarsest.r[i] = fbR; coarsest.g[i] = fbG; coarsest.b[i] = fbB; coarsest.d[i] = fbD; coarsest.a[i] = 1.0;
-      }
+      if (coarsest.a[i] <= 0.001) { coarsest.r[i] = fbR; coarsest.g[i] = fbG; coarsest.b[i] = fbB; coarsest.a[i] = 1.0; }
     }
 
     for (let li = levels.length - 2; li >= 0; li--) {
-      const fine = levels[li], coarse = levels[li + 1];
-      const fw = fine.w, fh = fine.h, cw = coarse.w, ch = coarse.h;
+      const fine = levels[li], coarse = levels[li + 1], fw = fine.w, fh = fine.h, cw = coarse.w, ch = coarse.h;
       for (let y = 0; y < fh; y++) {
-        const cy = (y + 0.5) * 0.5 - 0.5;
-        const cy0 = Math.max(0, Math.floor(cy)), cy1 = Math.min(ch - 1, cy0 + 1);
-        const ty = Math.max(0, Math.min(1, cy - cy0));
+        const cy = (y + 0.5) * 0.5 - 0.5, cy0 = Math.max(0, Math.floor(cy)), cy1 = Math.min(ch - 1, cy0 + 1), ty = Math.max(0, Math.min(1, cy - cy0));
         for (let x = 0; x < fw; x++) {
-          const idx = y * fw + x, fa = fine.a[idx];
-          if (fa >= 0.999) continue;
-          const cx = (x + 0.5) * 0.5 - 0.5;
-          const cx0 = ((Math.floor(cx) % cw) + cw) % cw, cx1 = (cx0 + 1) % cw;
-          const tx = cx - Math.floor(cx);
+          const idx = y * fw + x, fa = fine.a[idx]; if (fa >= 0.999) continue;
+          const cx = (x + 0.5) * 0.5 - 0.5, cx0 = ((Math.floor(cx) % cw) + cw) % cw, cx1 = (cx0 + 1) % cw, tx = cx - Math.floor(cx);
           const i00 = cy0 * cw + cx0, i10 = cy0 * cw + cx1, i01 = cy1 * cw + cx0, i11 = cy1 * cw + cx1;
           const bilerp = (arr) => (arr[i00] * (1 - tx) + arr[i10] * tx) * (1 - ty) + (arr[i01] * (1 - tx) + arr[i11] * tx) * ty;
           const invA = 1.0 - fa;
           fine.r[idx] = fine.r[idx] * fa + bilerp(coarse.r) * invA;
           fine.g[idx] = fine.g[idx] * fa + bilerp(coarse.g) * invA;
           fine.b[idx] = fine.b[idx] * fa + bilerp(coarse.b) * invA;
-          fine.d[idx] = fine.d[idx] * fa + bilerp(coarse.d) * invA;
           fine.a[idx] = 1.0;
         }
       }
     }
 
-    const maskValid = new Uint8Array(W * H);
-    for (let i = 0; i < W * H; i++) maskValid[i] = (depthFloat[i] - min2D[i]) <= 0.045 ? 1 : 0;
-    for (let pass = 0; pass < 2; pass++) {
-      for (let y = 0; y < H; y++) {
-        const yU = Math.max(0, y - 1), yD = Math.min(H - 1, y + 1);
-        for (let x = 0; x < W; x++) {
-          const idx = y * W + x;
-          if (maskValid[idx]) continue;
-          const xL = (x - 1 + W) % W, xR = (x + 1) % W;
-          const n0 = y * W + xL, n1 = y * W + xR, n2 = yU * W + x, n3 = yD * W + x;
-          r0[idx] = 0.25 * (r0[n0] + r0[n1] + r0[n2] + r0[n3]);
-          g0[idx] = 0.25 * (g0[n0] + g0[n1] + g0[n2] + g0[n3]);
-          b0[idx] = 0.25 * (b0[n0] + b0[n1] + b0[n2] + b0[n3]);
-          d0[idx] = 0.25 * (d0[n0] + d0[n1] + d0[n2] + d0[n3]);
-        }
-      }
-    }
-
     for (let i = 0; i < W * H; i++) {
-      px[i * 4]     = Math.max(0, Math.min(255, Math.round(r0[i])));
+      px[i * 4] = Math.max(0, Math.min(255, Math.round(r0[i])));
       px[i * 4 + 1] = Math.max(0, Math.min(255, Math.round(g0[i])));
       px[i * 4 + 2] = Math.max(0, Math.min(255, Math.round(b0[i])));
       px[i * 4 + 3] = 255;
@@ -443,104 +462,146 @@
     bgCtx.putImageData(imgData, 0, 0);
 
     bgPanoTex.image = bgCanvas;
-    bgPanoTex.wrapS = THREE.RepeatWrapping;
-    bgPanoTex.wrapT = THREE.ClampToEdgeWrapping;
-    bgPanoTex.minFilter = THREE.LinearMipmapLinearFilter;
-    bgPanoTex.magFilter = THREE.LinearFilter;
-    bgPanoTex.generateMipmaps = true;
-    bgPanoTex.flipY = false;
-    bgPanoTex.anisotropy = maxAniso;
-    bgPanoTex.colorSpace = THREE.NoColorSpace;
+    bgPanoTex.wrapS = THREE.RepeatWrapping; bgPanoTex.wrapT = THREE.ClampToEdgeWrapping;
+    bgPanoTex.minFilter = THREE.LinearMipmapLinearFilter; bgPanoTex.magFilter = THREE.LinearFilter;
+    bgPanoTex.generateMipmaps = true; bgPanoTex.flipY = false;
+    bgPanoTex.anisotropy = maxAniso; bgPanoTex.colorSpace = THREE.SRGBColorSpace;
     bgPanoTex.needsUpdate = true;
+  }
 
-    const bw = 128, bh = 64, bCols = bw + 1, bRows = bh + 1, bVerts = bCols * bRows;
-    const bPos = new Float32Array(bVerts * 3);
-    const bUv = new Float32Array(bVerts * 2);
-    const bDep = new Float32Array(bVerts);
-    const bEdg = new Float32Array(bVerts);
+  function applyMediaTextures() {
+    if (!state.panoSource) return;
 
-    let vp = 0, up = 0, dp = 0;
-    for (let iy = 0; iy < bRows; iy++) {
-      const v = iy / bh, theta = (0.5 - v) * Math.PI;
-      const ct = Math.cos(theta), st = Math.sin(theta);
-      const sy = Math.min(H - 1, Math.floor(v * (H - 1)));
-      for (let ix = 0; ix < bCols; ix++) {
-        const u = ix / bw, phi = (u - 0.5) * Math.PI * 2.0;
-        const sx = Math.floor(((ix % bw) / bw) * W);
-        bPos[vp++] = ct * Math.sin(phi);
-        bPos[vp++] = st;
-        bPos[vp++] = -ct * Math.cos(phi);
-        bUv[up++] = u; bUv[up++] = v;
-        bDep[dp++] = d0[sy * W + sx];
-      }
+    if (state.layout === 'tb') {
+      customUniforms.uPanoUvRect.value.set(0, 0, 1, 0.5);
+      customUniforms.uDepthUvRect.value.set(0, 0.5, 1, 0.5);
+    } else if (state.layout === 'sbs') {
+      customUniforms.uPanoUvRect.value.set(0, 0, 0.5, 1);
+      customUniforms.uDepthUvRect.value.set(0.5, 0, 0.5, 1);
+    } else {
+      customUniforms.uPanoUvRect.value.set(0, 0, 1, 1);
+      customUniforms.uDepthUvRect.value.set(0, 0, 1, 1);
     }
-    const bIdx = new Uint16Array(bw * bh * 6);
-    let bt = 0;
-    for (let iy = 0; iy < bh; iy++) {
-      for (let ix = 0; ix < bw; ix++) {
-        const a = iy * bCols + ix, b = a + 1, c = a + bCols, d = c + 1;
-        bIdx[bt++] = a; bIdx[bt++] = c; bIdx[bt++] = b;
-        bIdx[bt++] = b; bIdx[bt++] = c; bIdx[bt++] = d;
+
+    if (state.isPanoVideo) {
+      if (!panoTex.isVideoTexture) {
+        panoTex.dispose();
+        panoTex = new THREE.VideoTexture(panoVideoEl);
+        panoTex.wrapS = THREE.RepeatWrapping; panoTex.wrapT = THREE.ClampToEdgeWrapping;
+        panoTex.minFilter = THREE.LinearFilter; panoTex.magFilter = THREE.LinearFilter;
+        panoTex.flipY = false;
+        panoTex.colorSpace = THREE.SRGBColorSpace;
+        fgMat.map = panoTex;
+        fgMat.needsUpdate = true;
       }
+    } else {
+      if (panoTex.isVideoTexture) {
+        panoTex.dispose();
+        panoTex = makeBlankTex(true);
+        fgMat.map = panoTex;
+        fgMat.needsUpdate = true;
+      }
+      const rawW = state.panoSource.naturalWidth || state.panoSource.width || 1024;
+      const maxCap = Math.min(4096, APP.renderer.capabilities?.maxTextureSize || 4096);
+      const targetW = (rawW >= 3000 && maxCap >= 4096) ? 4096 : (rawW >= 1400 ? 2048 : 1024);
+      const targetH = targetW / 2;
+      uploadCanvas.width = targetW; uploadCanvas.height = targetH;
+      uploadCtx.imageSmoothingEnabled = true;
+      uploadCtx.drawImage(state.panoSource, 0, 0, targetW, targetH);
+
+      panoTex.image = uploadCanvas;
+      panoTex.wrapS = THREE.RepeatWrapping; panoTex.wrapT = THREE.ClampToEdgeWrapping;
+      panoTex.minFilter = THREE.LinearMipmapLinearFilter; panoTex.magFilter = THREE.LinearFilter;
+      panoTex.generateMipmaps = true; panoTex.flipY = false;
+      panoTex.anisotropy = maxAniso; panoTex.colorSpace = THREE.SRGBColorSpace;
+      panoTex.needsUpdate = true;
     }
-    bgGeo.setAttribute('position', new THREE.BufferAttribute(bPos, 3));
-    bgGeo.setAttribute('uv', new THREE.BufferAttribute(bUv, 2));
-    bgGeo.setAttribute('aDepth', new THREE.BufferAttribute(bDep, 1));
-    bgGeo.setAttribute('aEdgeFlag', new THREE.BufferAttribute(bEdg, 1));
-    bgGeo.setIndex(new THREE.BufferAttribute(bIdx, 1));
+
+    const usingVideoDepth = (state.layout === 'separate' && state.isDepthVideo) || (state.layout !== 'separate' && state.isPanoVideo);
+    customUniforms.uVideoMode.value = usingVideoDepth ? 1.0 : 0.0;
+
+    if (usingVideoDepth) {
+      const vidSrc = state.layout === 'separate' ? depthVideoEl : panoVideoEl;
+      if (!depthTex.isVideoTexture || depthTex.image !== vidSrc) {
+        depthTex.dispose();
+        depthTex = new THREE.VideoTexture(vidSrc);
+        depthTex.wrapS = THREE.RepeatWrapping; depthTex.wrapT = THREE.ClampToEdgeWrapping;
+        depthTex.minFilter = THREE.LinearFilter; depthTex.magFilter = THREE.LinearFilter;
+        depthTex.flipY = false;
+        depthTex.colorSpace = THREE.NoColorSpace;
+        customUniforms.uDepthTex.value = depthTex;
+        wireMat.uniforms.uDepthTex.value = depthTex;
+      }
+      const vw = vidSrc.videoWidth || 512, vh = vidSrc.videoHeight || 256;
+      customUniforms.uDepthTexel.value.set(1 / vw, 1 / vh);
+    } else if (depthTex.isVideoTexture) {
+      depthTex.dispose();
+      depthTex = makeBlankTex(false);
+      customUniforms.uDepthTex.value = depthTex;
+      wireMat.uniforms.uDepthTex.value = depthTex;
+    }
   }
 
   function reconstructMesh() {
-    if (!state.panoImage) return;
+    if (!state.panoSource) return;
+    applyMediaTextures();
 
     const dW = 512, dH = 256;
-    depthProcCanvas.width = dW; depthProcCanvas.height = dH;
-    depthProcCtx.imageSmoothingEnabled = true;
+    const usingVideoDepth = customUniforms.uVideoMode.value > 0.5;
+    let cleanDepth = new Float32Array(dW * dH);
 
-    const rawDepth = new Float32Array(dW * dH);
-    if (state.depthImage) {
-      depthProcCtx.drawImage(state.depthImage, 0, 0, dW, dH);
-      const dd = depthProcCtx.getImageData(0, 0, dW, dH).data;
+    if (!usingVideoDepth) {
+      const dSrc = state.layout === 'separate' ? state.depthSource : state.panoSource;
+      if (dSrc) {
+        depthProcCanvas.width = dW; depthProcCanvas.height = dH;
+        depthProcCtx.imageSmoothingEnabled = true;
+        const sw = dSrc.naturalWidth || dSrc.width || dW;
+        const sh = dSrc.naturalHeight || dSrc.height || dH;
+        const dr = customUniforms.uDepthUvRect.value;
+        depthProcCtx.drawImage(dSrc, dr.x * sw, dr.y * sh, dr.z * sw, dr.w * sh, 0, 0, dW, dH);
+        const dd = depthProcCtx.getImageData(0, 0, dW, dH).data;
+        const raw = new Float32Array(dW * dH);
+        for (let i = 0; i < dW * dH; i++) {
+          let lum = (0.299 * dd[i * 4] + 0.587 * dd[i * 4 + 1] + 0.114 * dd[i * 4 + 2]) / 255.0;
+          if (state.invertDepth) lum = 1.0 - lum;
+          if (lum < 0.025) lum = 0.0;
+          raw[i] = lum;
+        }
+        cleanDepth = state.smoothPasses > 0 ? bilateralAndLaplacianSmooth(raw, dW, dH, 0.055, state.smoothPasses) : raw;
+      } else {
+        cleanDepth.fill(0.25);
+      }
+
+      // Upload smoothed static depth map into uDepthTex
+      const depthImgData = depthProcCtx.createImageData(dW, dH);
+      const dt = depthImgData.data;
       for (let i = 0; i < dW * dH; i++) {
-        let lum = (0.299 * dd[i * 4] + 0.587 * dd[i * 4 + 1] + 0.114 * dd[i * 4 + 2]) / 255.0;
-        if (state.invertDepth) lum = 1.0 - lum;
-        if (lum < 0.025) lum = 0.0;
-        rawDepth[i] = lum;
+        const v = Math.max(0, Math.min(255, Math.round(cleanDepth[i] * 255)));
+        dt[i * 4] = v; dt[i * 4 + 1] = v; dt[i * 4 + 2] = v; dt[i * 4 + 3] = 255;
       }
-    } else {
-      rawDepth.fill(0.25);
-    }
+      depthProcCtx.putImageData(depthImgData, 0, 0);
+      depthTex.image = depthProcCanvas;
+      depthTex.wrapS = THREE.RepeatWrapping; depthTex.wrapT = THREE.ClampToEdgeWrapping;
+      depthTex.minFilter = THREE.LinearFilter; depthTex.magFilter = THREE.LinearFilter;
+      depthTex.flipY = false; depthTex.colorSpace = THREE.NoColorSpace;
+      depthTex.needsUpdate = true;
+      customUniforms.uDepthTexel.value.set(1 / dW, 1 / dH);
 
-    const cleanDepth = state.smoothDepth ? bilateralSmooth2D(rawDepth, dW, dH, 0.042, 2) : rawDepth;
+      // Build Pull-Push Inpainted Background Texture for zero-hole edge blending
+      const pr = customUniforms.uPanoUvRect.value;
+      buildInpaintedBackgroundTex(state.panoSource, [pr.x, pr.y, pr.z, pr.w], cleanDepth, dW, dH);
 
-    const depthTexData = depthProcCtx.createImageData(dW, dH);
-    const dt = depthTexData.data;
-    for (let y = 0; y < dH; y++) {
-      const yU = Math.max(0, y - 3), yD = Math.min(dH - 1, y + 3);
-      for (let x = 0; x < dW; x++) {
-        const i = y * dW + x;
-        const xL = (x - 3 + dW) % dW, xR = (x + 3) % dW;
-        const d = cleanDepth[i];
-        const avgNb = 0.25 * (cleanDepth[y * dW + xL] + cleanDepth[y * dW + xR] + cleanDepth[yU * dW + x] + cleanDepth[yD * dW + x]);
-        const crevice = Math.max(0, Math.min(1, 0.5 + (d - avgNb) * 3.0));
-        dt[i * 4] = Math.round(d * 255);
-        dt[i * 4 + 1] = Math.round(crevice * 255);
-        dt[i * 4 + 2] = 0;
-        dt[i * 4 + 3] = 255;
+      // Cache fast 128x64 collision buffer
+      for (let y = 0; y < COL_H; y++) {
+        const sy = Math.floor((y / COL_H) * dH);
+        for (let x = 0; x < COL_W; x++) {
+          const sx = Math.floor((x / COL_W) * dW);
+          colDepthBuf[y * COL_W + x] = cleanDepth[sy * dW + sx];
+        }
       }
     }
-    depthProcCtx.putImageData(depthTexData, 0, 0);
-    depthTex.image = depthProcCanvas;
-    depthTex.wrapS = THREE.RepeatWrapping;
-    depthTex.wrapT = THREE.ClampToEdgeWrapping;
-    depthTex.minFilter = THREE.LinearFilter;
-    depthTex.magFilter = THREE.LinearFilter;
-    depthTex.flipY = false;
-    depthTex.colorSpace = THREE.NoColorSpace;
-    depthTex.needsUpdate = true;
 
-    buildLdiBackgroundLayer(cleanDepth, dW, dH);
-
+    // Build Horizon-Concentrated Watertight Mesh (NEVER drops triangles -> 0 empty curves!)
     const preset = QUALITY_PRESETS[state.quality] || QUALITY_PRESETS.med;
     const segW = preset.segW, segH = preset.segH;
     const cols = segW + 1, rows = segH + 1, vertCount = cols * rows;
@@ -554,39 +615,40 @@
     }
 
     const depthGrid = new Float32Array(vertCount);
-    for (let iy = 0; iy < rows; iy++) {
-      const fy = vCoords[iy] * (dH - 1);
-      const y0 = Math.floor(fy), y1 = Math.min(dH - 1, y0 + 1), ty = fy - y0;
-      for (let ix = 0; ix < cols; ix++) {
-        const fx = ((ix % segW) / segW) * dW;
-        const x0 = Math.floor(fx) % dW, x1 = (x0 + 1) % dW, tx = fx - Math.floor(fx);
-        const v00 = cleanDepth[y0 * dW + x0], v10 = cleanDepth[y0 * dW + x1];
-        const v01 = cleanDepth[y1 * dW + x0], v11 = cleanDepth[y1 * dW + x1];
-        depthGrid[iy * cols + ix] = (v00 * (1 - tx) + v10 * tx) * (1 - ty) + (v01 * (1 - tx) + v11 * tx) * ty;
+    if (!usingVideoDepth) {
+      for (let iy = 0; iy < rows; iy++) {
+        const fy = vCoords[iy] * (dH - 1);
+        const y0 = Math.floor(fy), y1 = Math.min(dH - 1, y0 + 1), ty = fy - y0;
+        for (let ix = 0; ix < cols; ix++) {
+          const fx = ((ix % segW) / segW) * dW;
+          const x0 = Math.floor(fx) % dW, x1 = (x0 + 1) % dW, tx = fx - Math.floor(fx);
+          const v00 = cleanDepth[y0 * dW + x0], v10 = cleanDepth[y0 * dW + x1];
+          const v01 = cleanDepth[y1 * dW + x0], v11 = cleanDepth[y1 * dW + x1];
+          depthGrid[iy * cols + ix] = (v00 * (1 - tx) + v10 * tx) * (1 - ty) + (v01 * (1 - tx) + v11 * tx) * ty;
+        }
       }
+      for (let iy = 0; iy < rows; iy++) {
+        const dAvg = 0.5 * (depthGrid[iy * cols] + depthGrid[iy * cols + segW - 1]);
+        depthGrid[iy * cols] = dAvg; depthGrid[iy * cols + segW] = dAvg;
+      }
+      let topSum = 0, botSum = 0;
+      for (let ix = 0; ix < segW; ix++) { topSum += depthGrid[ix]; botSum += depthGrid[segH * cols + ix]; }
+      for (let ix = 0; ix < cols; ix++) { depthGrid[ix] = topSum / segW; depthGrid[segH * cols + ix] = botSum / segW; }
     }
-
-    for (let iy = 0; iy < rows; iy++) {
-      const dAvg = 0.5 * (depthGrid[iy * cols] + depthGrid[iy * cols + segW - 1]);
-      depthGrid[iy * cols] = dAvg; depthGrid[iy * cols + segW] = dAvg;
-    }
-    let topSum = 0, botSum = 0;
-    for (let ix = 0; ix < segW; ix++) { topSum += depthGrid[ix]; botSum += depthGrid[segH * cols + ix]; }
-    for (let ix = 0; ix < cols; ix++) { depthGrid[ix] = topSum / segW; depthGrid[segH * cols + ix] = botSum / segW; }
 
     const edgeFlag = new Float32Array(vertCount);
-    for (let iy = 0; iy < rows; iy++) {
-      const yU = Math.max(0, iy - 1), yD = Math.min(rows - 1, iy + 1);
-      for (let ix = 0; ix < cols; ix++) {
-        const xL = (ix - 1 + segW) % segW, xR = (ix + 1) % segW;
-        const d = depthGrid[iy * cols + ix];
-        const maxDiff = Math.max(
-          Math.abs(d - depthGrid[iy * cols + xL]),
-          Math.abs(d - depthGrid[iy * cols + xR]),
-          Math.abs(d - depthGrid[yU * cols + ix]),
-          Math.abs(d - depthGrid[yD * cols + ix])
-        );
-        edgeFlag[iy * cols + ix] = maxDiff > 0.045 ? 1.0 : 0.0;
+    if (!usingVideoDepth) {
+      for (let iy = 0; iy < rows; iy++) {
+        const yU = Math.max(0, iy - 1), yD = Math.min(rows - 1, iy + 1);
+        for (let ix = 0; ix < cols; ix++) {
+          const xL = (ix - 1 + segW) % segW, xR = (ix + 1) % segW;
+          const d = depthGrid[iy * cols + ix];
+          const maxDiff = Math.max(
+            Math.abs(d - depthGrid[iy * cols + xL]), Math.abs(d - depthGrid[iy * cols + xR]),
+            Math.abs(d - depthGrid[yU * cols + ix]), Math.abs(d - depthGrid[yD * cols + ix])
+          );
+          edgeFlag[iy * cols + ix] = maxDiff > 0.045 ? 1.0 : 0.0;
+        }
       }
     }
 
@@ -598,27 +660,19 @@
       const ct = Math.cos(theta), st = Math.sin(theta);
       for (let ix = 0; ix < cols; ix++) {
         const u = ix / segW, phi = (u - 0.5) * Math.PI * 2.0;
-        fPos[vp++] = ct * Math.sin(phi);
-        fPos[vp++] = st;
-        fPos[vp++] = -ct * Math.cos(phi);
+        fPos[vp++] = ct * Math.sin(phi); fPos[vp++] = st; fPos[vp++] = -ct * Math.cos(phi);
         fUv[up++] = u; fUv[up++] = v;
       }
     }
 
     const fullTris = new Uint16Array(segW * segH * 6);
-    const apronTris = new Uint16Array(segW * segH * 6);
     const wireIdx = new Uint16Array(segW * segH * 4);
-    let fPtr = 0, aPtr = 0, wPtr = 0;
-    const pushTri = (arr, p, i0, i1, i2) => { arr[p] = i0; arr[p + 1] = i1; arr[p + 2] = i2; return p + 3; };
-
+    let fPtr = 0, wPtr = 0;
     for (let iy = 0; iy < segH; iy++) {
       for (let ix = 0; ix < segW; ix++) {
         const a = iy * cols + ix, b = a + 1, c = a + cols, d = c + 1;
-        const da = depthGrid[a], db = depthGrid[b], dc = depthGrid[c], dd = depthGrid[d];
-        fPtr = pushTri(fullTris, fPtr, a, c, b);
-        fPtr = pushTri(fullTris, fPtr, b, c, d);
-        if (Math.max(da, dc, db) - Math.min(da, dc, db) <= 0.20) aPtr = pushTri(apronTris, aPtr, a, c, b);
-        if (Math.max(db, dc, dd) - Math.min(db, dc, dd) <= 0.20) aPtr = pushTri(apronTris, aPtr, b, c, d);
+        fullTris[fPtr++] = a; fullTris[fPtr++] = c; fullTris[fPtr++] = b;
+        fullTris[fPtr++] = b; fullTris[fPtr++] = c; fullTris[fPtr++] = d;
         wireIdx[wPtr++] = a; wireIdx[wPtr++] = b;
         wireIdx[wPtr++] = a; wireIdx[wPtr++] = c;
       }
@@ -633,6 +687,7 @@
     fgGeo.setAttribute('uv', uvAttr);
     fgGeo.setAttribute('aDepth', depAttr);
     fgGeo.setAttribute('aEdgeFlag', edgAttr);
+    fgGeo.setIndex(new THREE.BufferAttribute(fullTris, 1));
 
     fgWireGeo.setAttribute('position', posAttr);
     fgWireGeo.setAttribute('uv', uvAttr);
@@ -640,14 +695,12 @@
     fgWireGeo.setAttribute('aEdgeFlag', edgAttr);
     fgWireGeo.setIndex(new THREE.BufferAttribute(wireIdx, 1));
 
-    fullTriIndices = new THREE.BufferAttribute(fullTris, 1);
-    apronTriIndices = new THREE.BufferAttribute(apronTris.subarray(0, aPtr), 1);
-
     state.hasScene = true;
     state.visible = true;
     root.visible = true;
     syncShaderUniforms();
     recenterToUser();
+    APP.visual?.refreshMaterials?.();
     updateMiniPill();
   }
 
@@ -656,25 +709,18 @@
     const baseR = 8.0;
     const nearR = baseR / (1.0 + 4.5 * k);
     const farR = baseR + 52.0 * Math.min(k, 1.5);
-    const haze = k > 0.1 ? 0.05 : 0.0;
 
-    for (const m of [bgMat, fgMat, wireMat]) {
-      m.uniforms.uNearRadius.value = nearR;
-      m.uniforms.uFarRadius.value = farR;
-      m.uniforms.uDepthGamma.value = state.depthGamma;
-      m.uniforms.uWorldScale.value = state.worldScale;
-      if (m !== wireMat) m.uniforms.uHazeStrength.value = haze;
-    }
+    customUniforms.uNearRadius.value = nearR;
+    customUniforms.uFarRadius.value = farR;
+    customUniforms.uDepthGamma.value = state.depthGamma;
+    customUniforms.uWorldScale.value = state.worldScale;
+    customUniforms.uInvertDepth.value = state.invertDepth ? 1.0 : 0.0;
+    customUniforms.uUseLdiMix.value = state.useLdi ? 1.0 : 0.0;
+    customUniforms.uLitMix.value = state.litMix;
 
-    bgMesh.visible = state.visible && state.hasScene && state.useLdi && !state.showWireframe;
     fgMesh.visible = state.visible && state.hasScene;
     wireMesh.visible = state.visible && state.hasScene && state.showWireframe;
-
-    fgMat.uniforms.uUsePixelCut.value = (state.useLdi && state.usePixelCut) ? 1.0 : 0.0;
-    fgMat.uniforms.uCrevicePop.value = state.crevicePop ? 1.0 : 0.0;
-    if (apronTriIndices && fullTriIndices) {
-      fgGeo.setIndex(state.useLdi ? apronTriIndices : fullTriIndices);
-    }
+    root.position.y = state.anchorPos.y + state.floorOffset;
   }
 
   function recenterToUser() {
@@ -682,15 +728,179 @@
     const hp = APP.headPos || new THREE.Vector3(0, 1.55, 0);
     const hf = APP.headFwd || new THREE.Vector3(0, 0, -1);
     state.anchorPos.copy(hp);
-    root.position.copy(hp);
-    const yaw = Math.atan2(-hf.x, -hf.z);
-    root.rotation.set(0, yaw, 0);
+    root.position.set(hp.x, hp.y + state.floorOffset, hp.z);
+    root.rotation.set(0, Math.atan2(-hf.x, -hf.z), 0);
   }
 
   // --------------------------------------------------------------------
-  // 4. PROCEDURAL 360 TEST SCENE GENERATOR
+  // 4. REAL-TIME O(1) DEPTH MESH COLLISION ENGINE FOR ALL OBJECTS
+  // --------------------------------------------------------------------
+  function sampleDepthBufferAtUV(u, v) {
+    const uu = ((u % 1) + 1) % 1;
+    const vv = Math.max(0, Math.min(0.9999, v));
+    const fx = uu * COL_W, fy = vv * (COL_H - 1);
+    const x0 = Math.floor(fx) % COL_W, x1 = (x0 + 1) % COL_W, tx = fx - Math.floor(fx);
+    const y0 = Math.floor(fy), y1 = Math.min(COL_H - 1, y0 + 1), ty = fy - y0;
+    const d00 = colDepthBuf[y0 * COL_W + x0], d10 = colDepthBuf[y0 * COL_W + x1];
+    const d01 = colDepthBuf[y1 * COL_W + x0], d11 = colDepthBuf[y1 * COL_W + x1];
+    return (d00 * (1 - tx) + d10 * tx) * (1 - ty) + (d01 * (1 - tx) + d11 * tx) * ty;
+  }
+
+  function radiusFromDepth(d) {
+    const dg = Math.pow(Math.max(0, Math.min(1, d)), state.depthGamma);
+    const k = state.depthIntensity;
+    const invFar = 1.0 / Math.max(8.0 + 52.0 * Math.min(k, 1.5), 0.5);
+    const invNear = 1.0 / Math.max(8.0 / (1.0 + 4.5 * k), 0.35);
+    return (1.0 / (invFar + (invNear - invFar) * dg)) * state.worldScale;
+  }
+
+  function radiusAtDir(ux, uy, uz) {
+    const phi = Math.atan2(ux, -uz);
+    const u = phi / (Math.PI * 2) + 0.5;
+    const theta = Math.asin(Math.max(-1, Math.min(1, uy)));
+    const v = 0.5 - theta / Math.PI;
+    return radiusFromDepth(sampleDepthBufferAtUV(u, v));
+  }
+
+  const _tmpN = new THREE.Vector3();
+  function computeInwardNormalAtUV(u, v) {
+    const du = 0.012, dv = 0.022;
+    const sph = (uu, vv, r) => {
+      const phi = (uu - 0.5) * Math.PI * 2, th = (0.5 - Math.max(0.002, Math.min(0.998, vv))) * Math.PI;
+      const ct = Math.cos(th);
+      return [ct * Math.sin(phi) * r, Math.sin(th) * r, -ct * Math.cos(phi) * r];
+    };
+    const pR = sph(u + du, v, radiusFromDepth(sampleDepthBufferAtUV(u + du, v)));
+    const pL = sph(u - du, v, radiusFromDepth(sampleDepthBufferAtUV(u - du, v)));
+    const pD = sph(u, v + dv, radiusFromDepth(sampleDepthBufferAtUV(u, v + dv)));
+    const pU = sph(u, v - dv, radiusFromDepth(sampleDepthBufferAtUV(u, v - dv)));
+    const ux = pR[0] - pL[0], uy = pR[1] - pL[1], uz = pR[2] - pL[2];
+    const vx = pD[0] - pU[0], vy = pD[1] - pU[1], vz = pD[2] - pU[2];
+    // cross(pV, pU) points inward
+    _tmpN.set(vy * uz - vz * uy, vz * ux - vx * uz, vx * uy - vy * ux);
+    if (_tmpN.lengthSq() < 1e-8) _tmpN.set(0, 1, 0);
+    return _tmpN.normalize();
+  }
+
+  function stepDepthCollisions(nowMs) {
+    if (!state.collisionEnabled || !state.hasScene || !state.visible) return;
+    const ents = APP.entities;
+    if (!ents || !ents.length) return;
+
+    // Sync dynamic video depth collision map at ~15 Hz
+    const usingVideoDepth = customUniforms.uVideoMode.value > 0.5;
+    if (usingVideoDepth) {
+      const vid = state.layout === 'separate' ? depthVideoEl : panoVideoEl;
+      if (vid.readyState >= 2 && nowMs - state.lastColVideoSync > 66) {
+        state.lastColVideoSync = nowMs;
+        const sw = vid.videoWidth || COL_W, sh = vid.videoHeight || COL_H;
+        const dr = customUniforms.uDepthUvRect.value;
+        colCtx.drawImage(vid, dr.x * sw, dr.y * sh, dr.z * sw, dr.w * sh, 0, 0, COL_W, COL_H);
+        const dd = colCtx.getImageData(0, 0, COL_W, COL_H).data;
+        for (let i = 0; i < COL_W * COL_H; i++) {
+          let lum = (0.299 * dd[i * 4] + 0.587 * dd[i * 4 + 1] + 0.114 * dd[i * 4 + 2]) / 255.0;
+          if (state.invertDepth) lum = 1.0 - lum;
+          if (lum < 0.025) lum = 0.0;
+          colDepthBuf[i] = lum;
+        }
+      }
+    }
+
+    const yaw = root.rotation.y;
+    const cosY = Math.cos(-yaw), sinY = Math.sin(-yaw);
+    const cosF = Math.cos(yaw), sinF = Math.sin(yaw);
+
+    for (let i = 0; i < ents.length; i++) {
+      const ent = ents[i];
+      if (!ent || !ent.group || !ent.group.parent || ent.isHeld || ent.heldByBot) continue;
+      if (!ent.physics || !ent.physics.enabled) continue;
+
+      const p = ent.group.position;
+      const objR = Math.max(0.06, ent.physics.radius || 0.12);
+      const centerOffY = ent.meta?.halfHeight || objR;
+
+      const dx = p.x - root.position.x;
+      const dy = (p.y + centerOffY) - root.position.y;
+      const dz = p.z - root.position.z;
+
+      const lx = dx * cosY - dz * sinY;
+      const lz = dx * sinY + dz * cosY;
+      const ly = dy;
+
+      const dist = Math.hypot(lx, ly, lz);
+      if (dist < 0.05) continue;
+
+      const ux = lx / dist, uy = ly / dist, uz = lz / dist;
+      const phi = Math.atan2(ux, -uz);
+      const u = phi / (Math.PI * 2) + 0.5;
+      const v = 0.5 - Math.asin(Math.max(-1, Math.min(1, uy))) / Math.PI;
+      const meshR = radiusFromDepth(sampleDepthBufferAtUV(u, v));
+
+      if (dist + objR > meshR) {
+        const nLoc = computeInwardNormalAtUV(u, v);
+        const nx = nLoc.x * cosF - nLoc.z * sinF;
+        const nz = nLoc.x * sinF + nLoc.z * cosF;
+        const ny = nLoc.y;
+
+        const push = Math.min((dist + objR) - meshR, 0.35);
+        p.x += nx * push;
+        p.y += ny * push;
+        p.z += nz * push;
+
+        const vel = ent.physics.vel;
+        if (vel) {
+          const vn = vel.x * nx + vel.y * ny + vel.z * nz;
+          if (vn < 0) {
+            const bounce = ny > 0.55 ? (ent.physics.bounce ?? 0.45) : 0.48;
+            const imp = -(1 + bounce) * vn;
+            vel.x += nx * imp; vel.y += ny * imp; vel.z += nz * imp;
+            vel.multiplyScalar(0.94);
+            if (ny > 0.55 && Math.abs(vel.y) < 0.25) {
+              vel.y = 0;
+              ent.physics.grounded = true;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  function spawnTestCollisionBall() {
+    APP.updateHeadPose?.();
+    const hp = APP.headPos || new THREE.Vector3(0, 1.55, 0);
+    const hf = APP.headFwd || new THREE.Vector3(0, 0, -1);
+    const grp = new THREE.Group();
+    const col = new THREE.Color().setHSL(Math.random(), 0.78, 0.55);
+    const mesh = new THREE.Mesh(
+      new THREE.SphereGeometry(0.14, 24, 24),
+      new THREE.MeshStandardMaterial({ color: col, roughness: 0.32, metalness: 0.15 })
+    );
+    mesh.position.y = 0.14;
+    grp.add(mesh);
+    grp.position.copy(hp).addScaledVector(hf, 0.45);
+    grp.position.y -= 0.18;
+
+    const vel = hf.clone().multiplyScalar(4.8);
+    vel.y += 1.4;
+
+    APP.registerEntity(grp, {
+      name: 'physics_test_ball',
+      category: 'physics_prop',
+      grabbable: true,
+      physics: { enabled: true, gravity: true, bounce: 0.55, radius: 0.14, vel }
+    });
+    APP.visual?.refreshMaterials?.();
+  }
+
+  // --------------------------------------------------------------------
+  // 5. PROCEDURAL DEMO & VIDEO SYNC
   // --------------------------------------------------------------------
   function loadProceduralDemo() {
+    stopAllVideos();
+    state.isPanoVideo = false; state.isDepthVideo = false; state.layout = 'separate';
+    modal.querySelector('#nxr-p-layout').value = 'separate';
+    syncLayoutUI();
+
     const W = 1024, H = 512;
     const pCanvas = document.createElement('canvas'); pCanvas.width = W; pCanvas.height = H;
     const pCtx = pCanvas.getContext('2d');
@@ -713,48 +923,40 @@
         const phi = (x / W - 0.5) * Math.PI * 2;
         const dx = cosT * Math.sin(phi), dy = sinT, dz = -cosT * Math.cos(phi);
         let hitDist = 60.0, r = 0, g = 0, b = 0;
-
         const mtnH = 0.06 + 0.05 * Math.sin(phi * 3.0) + 0.03 * Math.cos(phi * 7.0 + 1.0);
         if (dy >= 0) {
           if (dy < mtnH) { hitDist = 42.0; r = 70; g = 88; b = 120; }
           else {
-            hitDist = 60.0;
-            const skyT = Math.min(1, dy * 1.4);
+            hitDist = 60.0; const skyT = Math.min(1, dy * 1.4);
             r = Math.floor(110 - skyT * 85); g = Math.floor(185 - skyT * 85); b = Math.floor(245 - skyT * 30);
             const sun = Math.pow(Math.max(0, dx * 0.4 + dy * 0.65 - dz * 0.64), 28) * 255;
             r = Math.min(255, r + sun); g = Math.min(255, g + sun * 0.9); b = Math.min(255, b + sun * 0.6);
           }
         } else {
-          const tGround = -camH / dy;
-          hitDist = Math.min(55.0, tGround);
+          const tGround = -camH / dy; hitDist = Math.min(55.0, tGround);
           const checker = ((Math.floor(dx * tGround) + Math.floor(dz * tGround)) & 1) === 0;
-          const fade = Math.exp(-tGround * 0.045);
-          const baseC = checker ? 205 : 145;
+          const fade = Math.exp(-tGround * 0.045), baseC = checker ? 205 : 145;
           r = Math.floor(baseC * fade + 115 * (1 - fade));
           g = Math.floor((baseC - 12) * fade + 125 * (1 - fade));
           b = Math.floor((baseC - 28) * fade + 145 * (1 - fade));
         }
-
         const horizLen = Math.hypot(dx, dz) + 1e-6;
         for (const p of pillars) {
           const px = Math.sin(p.ang) * p.dist, pz = -Math.cos(p.ang) * p.dist;
-          const hx = dx / horizLen, hz = dz / horizLen;
-          const proj = px * hx + pz * hz;
+          const proj = px * (dx / horizLen) + pz * (dz / horizLen);
           if (proj > 0) {
             const perp2 = px * px + pz * pz - proj * proj;
             if (perp2 < p.r * p.r) {
               const tH = proj - Math.sqrt(p.r * p.r - perp2), t3d = tH / horizLen, hitY = dy * t3d;
               if (hitY >= -camH && hitY <= p.h - camH && t3d < hitDist) {
-                hitDist = t3d;
-                const shade = 0.65 + 0.35 * ((proj - tH) / p.r);
+                hitDist = t3d; const shade = 0.65 + 0.35 * ((proj - tH) / p.r);
                 r = Math.floor(225 * shade); g = Math.floor(205 * shade); b = Math.floor(175 * shade);
               }
             }
           }
         }
         for (let i = 0; i < totems.length; i++) {
-          const s = totems[i];
-          const sx = Math.sin(s.ang) * s.dist, sz = -Math.cos(s.ang) * s.dist, sy = s.y;
+          const s = totems[i], sx = Math.sin(s.ang) * s.dist, sz = -Math.cos(s.ang) * s.dist, sy = s.y;
           const proj = sx * dx + sy * dy + sz * dz;
           if (proj > 0) {
             const d2 = sx * sx + sy * sy + sz * sz - proj * proj;
@@ -764,9 +966,7 @@
                 hitDist = tHit;
                 const nx = (dx * tHit - sx) / s.r, ny = (dy * tHit - sy) / s.r, nz = (dz * tHit - sz) / s.r;
                 const lit = Math.max(0.25, nx * 0.4 + ny * 0.7 - nz * 0.5);
-                r = Math.floor((i % 2 === 0 ? 56 : 244) * lit);
-                g = Math.floor((i % 2 === 0 ? 189 : 114) * lit);
-                b = Math.floor((i % 2 === 0 ? 248 : 182) * lit);
+                r = Math.floor((i % 2 === 0 ? 56 : 244) * lit); g = Math.floor((i % 2 === 0 ? 189 : 114) * lit); b = Math.floor((i % 2 === 0 ? 248 : 182) * lit);
               }
             }
           }
@@ -779,58 +979,78 @@
       }
     }
     pCtx.putImageData(pData, 0, 0); dCtx.putImageData(dData, 0, 0);
-    state.panoImage = pCanvas; state.depthImage = dCanvas;
-    updateUploadCardPreviews('Procedural 360° Courtyard (1024×512)', 'Analytical Depth Map (1024×512)', pCanvas, dCanvas);
-    uploadPanoramaTexture(pCanvas);
+    state.panoSource = pCanvas; state.depthSource = dCanvas;
+    updatePreviews('Procedural 360° Courtyard', 'Analytical Depth Map', pCanvas, dCanvas);
     reconstructMesh();
     closeModal();
-    APP.ui?.toast?.('Procedural 360° LDI Spatial Scene loaded! Walk or enter VR to see parallax.', 3200);
+    APP.ui?.toast?.('Loaded 360° Scene — try "Throw Ball" to test collisions & shadows!', 3200);
+  }
+
+  function stopAllVideos() {
+    try { panoVideoEl.pause(); } catch (_) {}
+    try { depthVideoEl.pause(); } catch (_) {}
+    if (state.panoVideoUrl) { URL.revokeObjectURL(state.panoVideoUrl); state.panoVideoUrl = null; }
+    if (state.depthVideoUrl) { URL.revokeObjectURL(state.depthVideoUrl); state.depthVideoUrl = null; }
   }
 
   // --------------------------------------------------------------------
-  // 5. GLASSMORPHIC NEXUSXR MODAL & FLOATING QUICK BAR
+  // 6. NEXUSXR GLASS MODAL & FLOATING BAR
   // --------------------------------------------------------------------
   const modal = document.createElement('div');
   modal.id = 'nxr-pano-modal';
   modal.className = 'modal-backdrop';
   modal.style.zIndex = '32';
   modal.innerHTML = [
-    '<div class="modal-card glass" style="max-width:520px;">',
+    '<div class="modal-card glass" style="max-width:540px;">',
     '  <div class="modal-header">',
-    '    <h3>🌐 360° LDI Spatial Panorama Studio</h3>',
+    '    <h3>🌐 360° Photo &amp; Video Spatial Reconstructor</h3>',
     '    <button class="btn" id="nxr-pano-close">Close</button>',
     '  </div>',
-    '  <div style="font-size:12px;color:#94a3b8;line-height:1.4;">Upload an equirectangular 360° panorama and its matching depth map (Bright = Near). Reconstructs a 2-layer LDI 6DoF mesh inside NexusXR for desktop, mobile, and Quest WebXR VR/AR.</div>',
+    '  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:#94a3b8;">',
+    '    <span>Media Layout:</span>',
+    '    <select id="nxr-p-layout" style="padding:4px 8px;font-size:12px;">',
+    '      <option value="separate" selected>2 Separate Files (Panorama + Depth)</option>',
+    '      <option value="tb">1 Packed File (Top RGB / Bottom Depth)</option>',
+    '      <option value="sbs">1 Packed File (Left RGB / Right Depth)</option>',
+    '    </select>',
+    '  </div>',
     '  <div style="display:grid;grid-template-columns:1fr;gap:8px;">',
     '    <label id="nxr-pano-box" style="display:flex;align-items:center;gap:10px;padding:10px;border-radius:12px;border:1.5px dashed rgba(0,240,180,0.35);background:rgba(255,255,255,0.04);cursor:pointer;">',
-    '      <input id="nxr-pano-file" type="file" accept="image/jpeg,image/png,image/*" style="display:none;" />',
-    '      <div id="nxr-pano-thumb" style="width:64px;height:36px;border-radius:7px;background:rgba(0,0,0,0.4);display:flex;align-items:center;justify-content:center;overflow:hidden;flex-shrink:0;">🌐</div>',
-    '      <div style="min-width:0;flex:1;"><div style="font-size:13px;font-weight:700;">1. 360° Panorama (JPG / PNG)</div><div id="nxr-pano-info" style="font-size:11px;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Tap to select equirectangular image</div></div>',
+    '      <input id="nxr-pano-file" type="file" accept="image/*,video/*" style="display:none;" />',
+    '      <div id="nxr-pano-thumb" style="width:64px;height:36px;border-radius:7px;background:rgba(0,0,0,0.4);display:flex;align-items:center;justify-content:center;overflow:hidden;flex-shrink:0;">🎬</div>',
+    '      <div style="min-width:0;flex:1;"><div style="font-size:13px;font-weight:700;">1. 360° Photo or Video (JPG/PNG/MP4/WebM)</div><div id="nxr-pano-info" style="font-size:11px;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Tap to select 360° photo or video</div></div>',
     '    </label>',
     '    <label id="nxr-depth-box" style="display:flex;align-items:center;gap:10px;padding:10px;border-radius:12px;border:1.5px dashed rgba(56,189,248,0.35);background:rgba(255,255,255,0.04);cursor:pointer;">',
-    '      <input id="nxr-depth-file" type="file" accept="image/jpeg,image/png,image/*" style="display:none;" />',
+    '      <input id="nxr-depth-file" type="file" accept="image/*,video/*" style="display:none;" />',
     '      <div id="nxr-depth-thumb" style="width:64px;height:36px;border-radius:7px;background:rgba(0,0,0,0.4);display:flex;align-items:center;justify-content:center;overflow:hidden;flex-shrink:0;">🗺️</div>',
-    '      <div style="min-width:0;flex:1;"><div style="font-size:13px;font-weight:700;">2. Depth Map (JPG / PNG)</div><div id="nxr-depth-info" style="font-size:11px;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Tap to select depth map (Bright = Near)</div></div>',
+    '      <div style="min-width:0;flex:1;"><div style="font-size:13px;font-weight:700;">2. Depth Map Photo or Video (Bright = Near)</div><div id="nxr-depth-info" style="font-size:11px;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Tap to select matching depth photo/video</div></div>',
     '    </label>',
+    '  </div>',
+    '  <div id="nxr-video-bar" class="hidden" style="display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:10px;background:rgba(0,0,0,0.35);border:1px solid rgba(255,255,255,0.1);">',
+    '    <button class="btn active" id="nxr-v-play">⏸ Pause</button>',
+    '    <input id="nxr-v-seek" type="range" min="0" max="100" step="0.1" value="0" style="flex:1;">',
+    '    <span id="nxr-v-time" style="font-size:11px;color:#cbd5e1;min-width:44px;text-align:right;">0:00</span>',
+    '    <button class="btn" id="nxr-v-mute">🔇</button>',
     '  </div>',
     '  <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">',
     '    <div><div style="display:flex;justify-content:space-between;font-size:11px;color:#94a3b8;"><span>Depth Intensity</span><strong id="nxr-p-depth-val" style="color:#e2e8f0;">1.00×</strong></div><input id="nxr-p-depth" type="range" min="0" max="2.5" step="0.05" value="1.0" style="width:100%;"></div>',
     '    <div><div style="display:flex;justify-content:space-between;font-size:11px;color:#94a3b8;"><span>Floor Curve</span><strong id="nxr-p-gamma-val" style="color:#e2e8f0;">1.00</strong></div><input id="nxr-p-gamma" type="range" min="0.5" max="2.0" step="0.05" value="1.0" style="width:100%;"></div>',
     '    <div><div style="display:flex;justify-content:space-between;font-size:11px;color:#94a3b8;"><span>World Scale</span><strong id="nxr-p-scale-val" style="color:#e2e8f0;">1.00×</strong></div><input id="nxr-p-scale" type="range" min="0.5" max="2.5" step="0.05" value="1.0" style="width:100%;"></div>',
+    '    <div><div style="display:flex;justify-content:space-between;font-size:11px;color:#94a3b8;"><span>Scene Lighting (visual.txt)</span><strong id="nxr-p-lit-val" style="color:#e2e8f0;">72%</strong></div><input id="nxr-p-lit" type="range" min="0" max="100" step="2" value="72" style="width:100%;"></div>',
+    '    <div><div style="display:flex;justify-content:space-between;font-size:11px;color:#94a3b8;"><span>Surface Smoothness</span><strong id="nxr-p-smooth-val" style="color:#e2e8f0;">3</strong></div><input id="nxr-p-smooth" type="range" min="0" max="5" step="1" value="3" style="width:100%;"></div>',
     '    <div style="display:flex;align-items:center;justify-content:space-between;font-size:12px;"><span>Density:</span><select id="nxr-p-qual" style="padding:4px 8px;font-size:12px;"><option value="low">Fast (160×80)</option><option value="med" selected>Balanced (256×128)</option><option value="high">Ultra (360×180)</option></select></div>',
     '  </div>',
     '  <div style="display:flex;flex-wrap:wrap;gap:6px;">',
-    '    <button class="btn active" id="nxr-p-ldi">2-Layer LDI</button>',
-    '    <button class="btn active" id="nxr-p-cut">Pixel Edge Cut</button>',
-    '    <button class="btn active" id="nxr-p-smooth">Bilateral Smooth</button>',
-    '    <button class="btn active" id="nxr-p-crevice">Crevice Pop</button>',
+    '    <button class="btn active" id="nxr-p-ldi">Smooth LDI</button>',
+    '    <button class="btn active" id="nxr-p-col">Mesh Collisions</button>',
     '    <button class="btn" id="nxr-p-invert">Invert Depth</button>',
     '    <button class="btn" id="nxr-p-wire">Wireframe</button>',
     '    <button class="btn" id="nxr-p-sway">Auto Sway</button>',
+    '    <button class="btn" id="nxr-p-ball">🎾 Throw Ball</button>',
     '  </div>',
     '  <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:4px;">',
-    '    <button class="btn active" id="nxr-p-build" style="flex:1;justify-content:center;" disabled>Build & Enter Scene</button>',
-    '    <button class="btn" id="nxr-p-demo">Load 360° Demo</button>',
+    '    <button class="btn active" id="nxr-p-build" style="flex:1;justify-content:center;" disabled>Enter 360° Scene</button>',
+    '    <button class="btn" id="nxr-p-demo">360° Demo</button>',
     '    <button class="btn" id="nxr-p-recenter">⌖ Recenter</button>',
     '    <button class="btn danger" id="nxr-p-clear">Remove 360°</button>',
     '  </div>',
@@ -838,12 +1058,12 @@
   ].join('');
   document.body.appendChild(modal);
 
-  // Floating quick bar when panorama is active
   const miniBar = document.createElement('div');
   miniBar.className = 'glass hidden';
   miniBar.style.cssText = 'position:fixed;top:64px;right:12px;z-index:15;padding:6px 8px;display:flex;gap:6px;align-items:center;pointer-events:auto;';
   miniBar.innerHTML = [
     '<button class="btn active" id="nxr-m-open">🌐 360°</button>',
+    '<button class="btn" id="nxr-m-ball" title="Throw test ball to see collisions & shadows">🎾</button>',
     '<button class="btn" id="nxr-m-recenter">⌖</button>',
     '<button class="btn" id="nxr-m-sway">Sway</button>',
     '<button class="btn danger" id="nxr-m-hide">✕</button>'
@@ -855,43 +1075,77 @@
     miniBar.querySelector('#nxr-m-sway').classList.toggle('active', state.autoSway);
   }
 
+  function syncLayoutUI() {
+    const sep = state.layout === 'separate';
+    modal.querySelector('#nxr-depth-box').style.display = sep ? 'flex' : 'none';
+    const ready = sep ? !!(state.panoSource && (state.depthSource || state.isPanoVideo)) : !!state.panoSource;
+    modal.querySelector('#nxr-p-build').disabled = !ready;
+    modal.querySelector('#nxr-video-bar').classList.toggle('hidden', !(state.isPanoVideo || state.isDepthVideo));
+  }
+
   function openModal() { modal.classList.add('open'); }
   function closeModal() { modal.classList.remove('open'); }
-
   modal.addEventListener('click', (e) => { if (e.target === modal) closeModal(); });
   modal.querySelector('#nxr-pano-close').onclick = closeModal;
 
-  function updateUploadCardPreviews(pText, dText, pImg, dImg) {
+  function updatePreviews(pText, dText, pMedia, dMedia) {
     if (pText) modal.querySelector('#nxr-pano-info').textContent = pText;
     if (dText) modal.querySelector('#nxr-depth-info').textContent = dText;
-    if (pImg) {
-      const tc = document.createElement('canvas'); tc.width = 128; tc.height = 72;
-      tc.getContext('2d').drawImage(pImg, 0, 0, 128, 72);
-      modal.querySelector('#nxr-pano-thumb').innerHTML = `<img src="${tc.toDataURL('image/jpeg', 0.7)}" style="width:100%;height:100%;object-fit:cover;">`;
+    if (pMedia) {
+      if (pMedia instanceof HTMLVideoElement) {
+        modal.querySelector('#nxr-pano-thumb').textContent = '🎬';
+      } else {
+        const tc = document.createElement('canvas'); tc.width = 128; tc.height = 72;
+        tc.getContext('2d').drawImage(pMedia, 0, 0, 128, 72);
+        modal.querySelector('#nxr-pano-thumb').innerHTML = `<img src="${tc.toDataURL('image/jpeg', 0.7)}" style="width:100%;height:100%;object-fit:cover;">`;
+      }
     }
-    if (dImg) {
-      const tc = document.createElement('canvas'); tc.width = 128; tc.height = 72;
-      tc.getContext('2d').drawImage(dImg, 0, 0, 128, 72);
-      modal.querySelector('#nxr-depth-thumb').innerHTML = `<img src="${tc.toDataURL('image/jpeg', 0.7)}" style="width:100%;height:100%;object-fit:cover;">`;
+    if (dMedia) {
+      if (dMedia instanceof HTMLVideoElement) {
+        modal.querySelector('#nxr-depth-thumb').textContent = '🎬';
+      } else {
+        const tc = document.createElement('canvas'); tc.width = 128; tc.height = 72;
+        tc.getContext('2d').drawImage(dMedia, 0, 0, 128, 72);
+        modal.querySelector('#nxr-depth-thumb').innerHTML = `<img src="${tc.toDataURL('image/jpeg', 0.7)}" style="width:100%;height:100%;object-fit:cover;">`;
+      }
     }
-    modal.querySelector('#nxr-p-build').disabled = !(state.panoImage && state.depthImage);
+    syncLayoutUI();
   }
 
-  function loadImg(file, cb) {
+  function loadMediaFile(file, videoEl, urlField, onReady) {
     const url = URL.createObjectURL(file);
-    const img = new Image();
-    img.onload = () => { cb(img); URL.revokeObjectURL(url); };
-    img.onerror = () => { URL.revokeObjectURL(url); APP.ui?.toast?.('Failed to decode image.'); };
-    img.src = url;
+    if (file.type.startsWith('video/') || /\.(mp4|webm|mov|m4v)$/i.test(file.name)) {
+      if (state[urlField]) URL.revokeObjectURL(state[urlField]);
+      state[urlField] = url;
+      videoEl.src = url;
+      videoEl.onloadeddata = () => {
+        videoEl.play().catch(() => {});
+        onReady(videoEl, true);
+      };
+      videoEl.onerror = () => APP.ui?.toast?.('Failed to decode video.');
+    } else {
+      const img = new Image();
+      img.onload = () => { onReady(img, false); URL.revokeObjectURL(url); };
+      img.onerror = () => { URL.revokeObjectURL(url); APP.ui?.toast?.('Failed to decode image.'); };
+      img.src = url;
+    }
   }
+
+  modal.querySelector('#nxr-p-layout').addEventListener('change', (e) => {
+    state.layout = e.target.value;
+    syncLayoutUI();
+    if (state.panoSource) reconstructMesh();
+  });
 
   modal.querySelector('#nxr-pano-file').addEventListener('change', (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
-    loadImg(f, (img) => {
-      state.panoImage = img;
-      updateUploadCardPreviews(`${f.name} (${img.naturalWidth}×${img.naturalHeight})`, null, img, null);
-      uploadPanoramaTexture(img);
+    loadMediaFile(f, panoVideoEl, 'panoVideoUrl', (media, isVid) => {
+      state.panoSource = media;
+      state.isPanoVideo = isVid;
+      const dims = isVid ? `${media.videoWidth}×${media.videoHeight} video` : `${media.naturalWidth}×${media.naturalHeight}`;
+      updatePreviews(`${f.name} (${dims})`, null, media, null);
+      if (state.isDepthVideo && isVid) { depthVideoEl.currentTime = 0; panoVideoEl.currentTime = 0; }
       reconstructMesh();
     });
   });
@@ -899,34 +1153,78 @@
   modal.querySelector('#nxr-depth-file').addEventListener('change', (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
-    loadImg(f, (img) => {
-      state.depthImage = img;
-      updateUploadCardPreviews(null, `${f.name} (${img.naturalWidth}×${img.naturalHeight})`, null, img);
-      if (state.panoImage) reconstructMesh();
+    loadMediaFile(f, depthVideoEl, 'depthVideoUrl', (media, isVid) => {
+      state.depthSource = media;
+      state.isDepthVideo = isVid;
+      const dims = isVid ? `${media.videoWidth}×${media.videoHeight} video` : `${media.naturalWidth}×${media.naturalHeight}`;
+      updatePreviews(null, `${f.name} (${dims})`, null, media);
+      if (state.isPanoVideo && isVid) { depthVideoEl.currentTime = 0; panoVideoEl.currentTime = 0; }
+      if (state.panoSource) reconstructMesh();
     });
   });
 
+  // Video playback controls
+  const vPlayBtn = modal.querySelector('#nxr-v-play');
+  const vSeek = modal.querySelector('#nxr-v-seek');
+  const vTime = modal.querySelector('#nxr-v-time');
+  const vMuteBtn = modal.querySelector('#nxr-v-mute');
+
+  vPlayBtn.onclick = () => {
+    const master = state.isPanoVideo ? panoVideoEl : depthVideoEl;
+    if (master.paused) {
+      if (state.isPanoVideo) panoVideoEl.play().catch(() => {});
+      if (state.isDepthVideo) depthVideoEl.play().catch(() => {});
+      vPlayBtn.textContent = '⏸ Pause';
+    } else {
+      panoVideoEl.pause(); depthVideoEl.pause();
+      vPlayBtn.textContent = '▶ Play';
+    }
+  };
+
+  vSeek.addEventListener('input', () => {
+    const master = state.isPanoVideo ? panoVideoEl : depthVideoEl;
+    if (!master.duration || !isFinite(master.duration)) return;
+    const t = (parseFloat(vSeek.value) / 100) * master.duration;
+    if (state.isPanoVideo) panoVideoEl.currentTime = t;
+    if (state.isDepthVideo) depthVideoEl.currentTime = t;
+  });
+
+  vMuteBtn.onclick = () => {
+    state.videoMuted = !state.videoMuted;
+    panoVideoEl.muted = state.videoMuted;
+    vMuteBtn.textContent = state.videoMuted ? '🔇' : '🔊';
+  };
+
+  // Sliders & toggles
   modal.querySelector('#nxr-p-depth').addEventListener('input', (e) => {
     state.depthIntensity = parseFloat(e.target.value);
     modal.querySelector('#nxr-p-depth-val').textContent = `${state.depthIntensity.toFixed(2)}×`;
     syncShaderUniforms();
   });
-
   modal.querySelector('#nxr-p-gamma').addEventListener('input', (e) => {
     state.depthGamma = parseFloat(e.target.value);
     modal.querySelector('#nxr-p-gamma-val').textContent = state.depthGamma.toFixed(2);
     syncShaderUniforms();
   });
-
   modal.querySelector('#nxr-p-scale').addEventListener('input', (e) => {
     state.worldScale = parseFloat(e.target.value);
     modal.querySelector('#nxr-p-scale-val').textContent = `${state.worldScale.toFixed(2)}×`;
     syncShaderUniforms();
   });
-
+  modal.querySelector('#nxr-p-lit').addEventListener('input', (e) => {
+    const pct = parseInt(e.target.value, 10);
+    state.litMix = pct / 100;
+    modal.querySelector('#nxr-p-lit-val').textContent = `${pct}%`;
+    syncShaderUniforms();
+  });
+  modal.querySelector('#nxr-p-smooth').addEventListener('input', (e) => {
+    state.smoothPasses = parseInt(e.target.value, 10);
+    modal.querySelector('#nxr-p-smooth-val').textContent = String(state.smoothPasses);
+    if (state.panoSource && customUniforms.uVideoMode.value < 0.5) reconstructMesh();
+  });
   modal.querySelector('#nxr-p-qual').addEventListener('change', (e) => {
     state.quality = e.target.value;
-    if (state.panoImage) reconstructMesh();
+    if (state.panoSource) reconstructMesh();
   });
 
   const bindToggle = (sel, key, rebuild = false) => {
@@ -934,33 +1232,29 @@
     btn.onclick = () => {
       state[key] = !state[key];
       btn.classList.toggle('active', state[key]);
-      if (rebuild && state.panoImage) reconstructMesh();
+      if (rebuild && state.panoSource && customUniforms.uVideoMode.value < 0.5) reconstructMesh();
       else syncShaderUniforms();
       updateMiniPill();
     };
   };
   bindToggle('#nxr-p-ldi', 'useLdi');
-  bindToggle('#nxr-p-cut', 'usePixelCut');
-  bindToggle('#nxr-p-smooth', 'smoothDepth', true);
-  bindToggle('#nxr-p-crevice', 'crevicePop');
+  bindToggle('#nxr-p-col', 'collisionEnabled');
   bindToggle('#nxr-p-invert', 'invertDepth', true);
   bindToggle('#nxr-p-wire', 'showWireframe');
   bindToggle('#nxr-p-sway', 'autoSway');
 
+  modal.querySelector('#nxr-p-ball').onclick = () => { closeModal(); spawnTestCollisionBall(); };
   modal.querySelector('#nxr-p-build').onclick = () => {
-    if (state.panoImage) {
-      state.visible = true;
-      root.visible = true;
-      recenterToUser();
-      updateMiniPill();
-      closeModal();
+    if (state.panoSource) {
+      state.visible = true; root.visible = true; recenterToUser(); updateMiniPill(); closeModal();
     }
   };
   modal.querySelector('#nxr-p-demo').onclick = loadProceduralDemo;
-  modal.querySelector('#nxr-p-recenter').onclick = () => { recenterToUser(); APP.ui?.toast?.('Panorama recentered to you.'); };
+  modal.querySelector('#nxr-p-recenter').onclick = () => { recenterToUser(); APP.ui?.toast?.('Panorama recentered.'); };
   modal.querySelector('#nxr-p-clear').onclick = clearPanorama;
 
   miniBar.querySelector('#nxr-m-open').onclick = openModal;
+  miniBar.querySelector('#nxr-m-ball').onclick = spawnTestCollisionBall;
   miniBar.querySelector('#nxr-m-recenter').onclick = () => { recenterToUser(); APP.ui?.toast?.('Panorama recentered.'); };
   miniBar.querySelector('#nxr-m-sway').onclick = () => {
     state.autoSway = !state.autoSway;
@@ -971,19 +1265,33 @@
   miniBar.querySelector('#nxr-m-hide').onclick = clearPanorama;
 
   function clearPanorama() {
-    state.visible = false;
-    state.autoSway = false;
-    root.visible = false;
-    updateMiniPill();
-    closeModal();
+    state.visible = false; state.autoSway = false; root.visible = false;
+    panoVideoEl.pause(); depthVideoEl.pause();
+    updateMiniPill(); closeModal();
     APP.ui?.toast?.('360° Panorama hidden.');
   }
 
   // --------------------------------------------------------------------
-  // 6. FRAME UPDATE (Smooth Auto-Sway Parallax Preview)
+  // 7. FRAME LOOP: VIDEO SYNC, AUTO-SWAY & DEPTH COLLISIONS
   // --------------------------------------------------------------------
   const unsubFrame = APP.onUpdate((dt) => {
     if (!state.visible || !state.hasScene) return;
+
+    // Sync dual videos & update progress bar
+    if (state.isPanoVideo || state.isDepthVideo) {
+      const master = state.isPanoVideo ? panoVideoEl : depthVideoEl;
+      if (state.isPanoVideo && state.isDepthVideo && state.layout === 'separate' && !panoVideoEl.paused) {
+        if (Math.abs(depthVideoEl.currentTime - panoVideoEl.currentTime) > 0.08) {
+          depthVideoEl.currentTime = panoVideoEl.currentTime;
+        }
+      }
+      if (modal.classList.contains('open') && master.duration && isFinite(master.duration)) {
+        vSeek.value = String((master.currentTime / master.duration) * 100);
+        const s = Math.floor(master.currentTime);
+        vTime.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+      }
+    }
+
     if (state.autoSway) {
       state.swayPhase += dt * 1.25;
       root.position.set(
@@ -992,40 +1300,34 @@
         state.anchorPos.z - Math.sin(state.swayPhase * 2.0) * 0.20 * state.worldScale
       );
     }
+
+    stepDepthCollisions(performance.now());
   });
 
   // --------------------------------------------------------------------
-  // 7. ABILITY HANDLER & CLEANUP FOR SANDBOX HOT-RELOAD
+  // 8. ABILITY REGISTRATION & CLEANUP
   // --------------------------------------------------------------------
   APP.pano6dof = {
-    open: openModal,
-    close: closeModal,
-    demo: loadProceduralDemo,
-    recenter: recenterToUser,
-    clear: clearPanorama,
-    state
+    open: openModal, close: closeModal, demo: loadProceduralDemo,
+    recenter: recenterToUser, clear: clearPanorama, throwBall: spawnTestCollisionBall,
+    radiusAtDir, state
   };
 
   APP.registerAbilityHandler('pano_6dof_studio', (cmd) => {
     const low = String(cmd || '').toLowerCase();
     if (!low) return { ok: true };
-    if (low.includes('demo') || low.includes('test') || low.includes('تجربة')) {
-      loadProceduralDemo();
-    } else if (low.includes('clear') || low.includes('remove') || low.includes('hide') || low.includes('close') || low.includes('ازالة') || low.includes('اخفاء')) {
-      clearPanorama();
-    } else if (low.includes('recenter') || low.includes('center') || low.includes('وسط')) {
-      recenterToUser();
-    } else {
-      openModal();
-    }
+    if (low.includes('demo') || low.includes('test') || low.includes('تجربة')) loadProceduralDemo();
+    else if (low.includes('clear') || low.includes('remove') || low.includes('hide') || low.includes('close') || low.includes('ازالة') || low.includes('اخفاء')) clearPanorama();
+    else if (low.includes('recenter') || low.includes('center') || low.includes('وسط')) recenterToUser();
+    else openModal();
     return { ok: true };
   });
 
   APP._inst2Cleanup = function () {
     if (typeof unsubFrame === 'function') unsubFrame();
+    stopAllVideos();
     if (root.parent) root.parent.remove(root);
-    bgGeo.dispose(); fgGeo.dispose(); fgWireGeo.dispose();
-    bgMat.dispose(); fgMat.dispose(); wireMat.dispose();
+    fgGeo.dispose(); fgWireGeo.dispose(); fgMat.dispose(); wireMat.dispose();
     panoTex.dispose(); bgPanoTex.dispose(); depthTex.dispose();
     if (modal.parentNode) modal.parentNode.removeChild(modal);
     if (miniBar.parentNode) miniBar.parentNode.removeChild(miniBar);
@@ -1036,7 +1338,7 @@
 
 @ability: pano_6dof_demo
 @label: 360° Demo Scene
-@desc: Instantly builds the procedural 360° LDI spatial demo scene.
+@desc: Instantly builds the procedural 360° spatial demo scene with collisions and lighting.
 @match: demo panorama | test panorama | panorama demo | تجربة البانوراما
 @code:
 APP.pano6dof?.demo?.();
