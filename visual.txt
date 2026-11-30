@@ -1,15 +1,15 @@
 # ======================================================================
-# visual.txt — Ultra-Realistic Phone-Camera & WebXR-Stereo Engine
-#              Object-Locked Tactile PBR (Bumps/Smudges/Subtle Scuffs),
-#              No Floor Reflection, Opaque Matrix/Studio/Construct Floors,
-#              Turbulent Localized Smoke Clouds, Mutual Colored GI/Shadows,
-#              Per-Eye WebXR & Desktop Depth Blur + Motion Blur + Grain,
-#              & Dynamic 360° / GLB Environment Loader with Live IBL Capture
+# visual.txt — Natural Phone-Camera & WebXR-Stereo Realism Engine
+#              Non-Metallic True PBR Material Physics, Object-Locked
+#              Micro-Detail, Opaque Floors (No Reflection / Zero Clip),
+#              Turbulent Localized Smoke Clouds, Per-Eye WebXR & Desktop
+#              Bokeh Depth Blur + Motion Blur + CMOS Grain,
+#              & Dynamic Asset GLB / 360° Environment Picker + Live IBL
 # ======================================================================
 
 @ability: visual_world_fx
 @autorun
-@desc: Fast phone-camera & Quest 2 WebXR-stereo rendering, object-locked tactile micro-detail, glowing rim edges & colored GI across all GLB meshes, turbulent localized smoke clouds, per-eye WebXR & desktop bokeh depth blur & shutter motion blur, CMOS grain, Matrix dissolve/materialize, and dynamic 360° / GLB environments with live IBL lighting & reflections.
+@desc: Photorealistic phone-camera & WebXR-stereo rendering, natural non-metallic PBR micro-detail glued to meshes, turbulent localized smoke clouds, mutual colored GI/shadows, per-eye WebXR & desktop bokeh depth blur & shutter motion blur, CMOS grain, Matrix dissolve/materialize, and live GLB / 360° asset environment loader with IBL lighting & reflections.
 @match: environment | passthrough | matrix mode | matrix black | construct mode | construct gray | default room | 360 | glb scene | scene | realism | photorealism | smoke | clouds | الواقعية | بيئة ماتريكس | الغرفة البيضاء | الواقع المعزز
 @code:
 (function () {
@@ -39,6 +39,7 @@
     realismEnabled: true,
     xrActive: false,
     xrCamerasCount: 0,
+    xrPostEyesDrawn: 0,
     toneMapping: 'none',
     pmremReady: false,
     iblActive: false,
@@ -99,16 +100,16 @@
   emptyTex.needsUpdate = true;
 
   const TUNE = {
-    dofStrength: 1.05,
-    motionGain: 6.2,
-    motionMax: 0.065,
-    motionSmooth: 0.72,
+    dofStrength: 1.15,
+    motionGain: 8.5,
+    motionMax: 0.08,
+    motionSmooth: 0.78,
     grainScale: 1.0,
     bloomScale: 1.0
   };
 
   // ====================================================================
-  // 0. PRE-BAKED PROCEDURAL TEXTURES (Fast Bumps/Smudges/Scuffs/Smoke)
+  // 0. PRE-BAKED PROCEDURAL TEXTURES (Bumps/Smudges/Subtle Scuffs/Smoke)
   // ====================================================================
   function createMatrixGlyphAtlas() {
     const size = 1024, cells = 8, cell = size / cells;
@@ -147,7 +148,6 @@
     return tex;
   }
 
-  // Tileable 512x512 Imperfection Map: R=Micro-Pores/Grain, G=Soft Smudges, B=Subtle Scuffs, A=Bump Height
   function createSurfaceDetailTexture() {
     const size = 512;
     const c = document.createElement('canvas');
@@ -299,7 +299,7 @@
   const contactShadowTex = createContactShadowTexture();
 
   // ====================================================================
-  // 1. PROCEDURAL + LIVE 360° / GLB SCENE IBL & LIGHT EXTRACTION
+  // 1. BALANCED NATURAL HDR IBL + 360° / GLB ENVIRONMENT CAPTURE
   // ====================================================================
   let pmremGen = null;
   const pmremCache = new Map();
@@ -375,29 +375,30 @@
 
     if (modeName === 'matrix_black') {
       envScene.background = new THREE.Color(0x030806);
-      addPanel(new THREE.PlaneGeometry(18, 18), new THREE.Color(0x526275), new THREE.Vector3(0, 8.5, 0), new THREE.Euler(Math.PI / 2, 0, 0));
-      addPanel(new THREE.PlaneGeometry(4.2, 4.2), new THREE.Color(0xfffaf0).multiplyScalar(3.2), new THREE.Vector3(4.5, 5.5, 4.2), new THREE.Euler(0.65, -Math.PI * 0.75, 0));
-      addPanel(new THREE.PlaneGeometry(5.5, 3.8), new THREE.Color(0xa7f3d0).multiplyScalar(1.4), new THREE.Vector3(-5.5, 3.0, 3.5), new THREE.Euler(0.25, Math.PI * 0.65, 0));
-      addPanel(new THREE.PlaneGeometry(18, 18), new THREE.Color(0x084c32).multiplyScalar(1.4), new THREE.Vector3(0, -4.5, 0), new THREE.Euler(-Math.PI / 2, 0, 0));
-      for (let i = 0; i < 12; i++) {
-        const a = (i / 12) * Math.PI * 2;
-        const c = (i % 3 === 0) ? new THREE.Color(0xd1fae5).multiplyScalar(2.2) : new THREE.Color(0x00ff95).multiplyScalar(1.5);
-        addPanel(new THREE.PlaneGeometry(0.22, 4.5), c, new THREE.Vector3(Math.cos(a) * 6.8, 1.4, Math.sin(a) * 6.8), new THREE.Euler(0, -a + Math.PI / 2, 0));
+      // Soft natural diffuse environment — keeps matte surfaces non-metallic!
+      addPanel(new THREE.PlaneGeometry(18, 18), new THREE.Color(0x3a4856), new THREE.Vector3(0, 8.5, 0), new THREE.Euler(Math.PI / 2, 0, 0));
+      addPanel(new THREE.PlaneGeometry(4.5, 4.5), new THREE.Color(0xfffaf0).multiplyScalar(1.6), new THREE.Vector3(4.5, 5.5, 4.2), new THREE.Euler(0.65, -Math.PI * 0.75, 0));
+      addPanel(new THREE.PlaneGeometry(5.5, 3.8), new THREE.Color(0x64748b).multiplyScalar(0.85), new THREE.Vector3(-5.5, 3.0, 3.5), new THREE.Euler(0.25, Math.PI * 0.65, 0));
+      addPanel(new THREE.PlaneGeometry(18, 18), new THREE.Color(0x063623), new THREE.Vector3(0, -4.5, 0), new THREE.Euler(-Math.PI / 2, 0, 0));
+      for (let i = 0; i < 8; i++) {
+        const a = (i / 8) * Math.PI * 2;
+        const c = (i % 2 === 0) ? new THREE.Color(0x6ee7b7).multiplyScalar(1.1) : new THREE.Color(0x10b981).multiplyScalar(0.85);
+        addPanel(new THREE.PlaneGeometry(0.18, 3.6), c, new THREE.Vector3(Math.cos(a) * 6.8, 1.4, Math.sin(a) * 6.8), new THREE.Euler(0, -a + Math.PI / 2, 0));
       }
     } else if (modeName === 'construct_gray') {
-      envScene.background = new THREE.Color(0xdce5ef);
-      addPanel(new THREE.PlaneGeometry(20, 20), new THREE.Color(0xffffff).multiplyScalar(1.3), new THREE.Vector3(0, 8.5, 0), new THREE.Euler(Math.PI / 2, 0, 0));
-      addPanel(new THREE.PlaneGeometry(20, 20), new THREE.Color(0xb4c2d1), new THREE.Vector3(0, -4.5, 0), new THREE.Euler(-Math.PI / 2, 0, 0));
-      addPanel(new THREE.PlaneGeometry(6.5, 5.0), new THREE.Color(0xfffbeb).multiplyScalar(2.5), new THREE.Vector3(5, 4.5, 5), new THREE.Euler(0.45, -Math.PI * 0.75, 0));
+      envScene.background = new THREE.Color(0xd2dce6);
+      addPanel(new THREE.PlaneGeometry(20, 20), new THREE.Color(0xf8fafc), new THREE.Vector3(0, 8.5, 0), new THREE.Euler(Math.PI / 2, 0, 0));
+      addPanel(new THREE.PlaneGeometry(20, 20), new THREE.Color(0x94a3b8), new THREE.Vector3(0, -4.5, 0), new THREE.Euler(-Math.PI / 2, 0, 0));
+      addPanel(new THREE.PlaneGeometry(6.5, 5.0), new THREE.Color(0xfffbeb).multiplyScalar(1.5), new THREE.Vector3(5, 4.5, 5), new THREE.Euler(0.45, -Math.PI * 0.75, 0));
     } else {
-      envScene.background = new THREE.Color(0x0e1624);
-      addPanel(new THREE.PlaneGeometry(18, 18), new THREE.Color(0x70849c), new THREE.Vector3(0, 8.5, 0), new THREE.Euler(Math.PI / 2, 0, 0));
-      addPanel(new THREE.PlaneGeometry(18, 18), new THREE.Color(0x1e293b), new THREE.Vector3(0, -4.5, 0), new THREE.Euler(-Math.PI / 2, 0, 0));
-      addPanel(new THREE.PlaneGeometry(4.8, 4.2), new THREE.Color(0xfff7ed).multiplyScalar(3.0), new THREE.Vector3(4.5, 5.0, 4.8), new THREE.Euler(0.55, -Math.PI * 0.75, 0));
-      addPanel(new THREE.PlaneGeometry(6.0, 4.0), new THREE.Color(0xbae6fd).multiplyScalar(1.35), new THREE.Vector3(-5.5, 3.2, 3.0), new THREE.Euler(0.2, Math.PI * 0.65, 0));
+      envScene.background = new THREE.Color(0x0c131f);
+      addPanel(new THREE.PlaneGeometry(18, 18), new THREE.Color(0x4f6178), new THREE.Vector3(0, 8.5, 0), new THREE.Euler(Math.PI / 2, 0, 0));
+      addPanel(new THREE.PlaneGeometry(18, 18), new THREE.Color(0x16202e), new THREE.Vector3(0, -4.5, 0), new THREE.Euler(-Math.PI / 2, 0, 0));
+      addPanel(new THREE.PlaneGeometry(4.8, 4.2), new THREE.Color(0xfff7ed).multiplyScalar(1.5), new THREE.Vector3(4.5, 5.0, 4.8), new THREE.Euler(0.55, -Math.PI * 0.75, 0));
+      addPanel(new THREE.PlaneGeometry(6.0, 4.0), new THREE.Color(0x93c5fd).multiplyScalar(0.85), new THREE.Vector3(-5.5, 3.2, 3.0), new THREE.Euler(0.2, Math.PI * 0.65, 0));
     }
 
-    const rt = pmremGen.fromScene(envScene, 0.035);
+    const rt = pmremGen.fromScene(envScene, 0.045);
     for (let i = 0; i < disposables.length; i++) disposables[i].dispose();
     pmremCache.set(modeName, rt);
     return rt;
@@ -419,7 +420,7 @@
     }
     if (String(envName).startsWith('glb:') && capturedGlbPmremRT) {
       scene.environment = capturedGlbPmremRT.texture;
-      if ('environmentIntensity' in scene) scene.environmentIntensity = 1.05;
+      if ('environmentIntensity' in scene) scene.environmentIntensity = 0.85;
       diag.iblActive = true;
       diag.iblSource = envName;
       return;
@@ -432,7 +433,7 @@
         custom360PmremRT = pmremGen.fromEquirectangular(tex360);
         tex360.mapping = prevMap;
         scene.environment = custom360PmremRT.texture;
-        if ('environmentIntensity' in scene) scene.environmentIntensity = 1.05;
+        if ('environmentIntensity' in scene) scene.environmentIntensity = 0.85;
         if (tex360.image) extractEquirectPalette(tex360.image);
         diag.iblActive = true;
         diag.iblSource = envName;
@@ -447,7 +448,7 @@
     if (rt) {
       scene.environment = rt.texture;
       if ('environmentIntensity' in scene) {
-        scene.environmentIntensity = key === 'matrix_black' ? 0.85 : (key === 'construct_gray' ? 0.92 : 0.90);
+        scene.environmentIntensity = key === 'matrix_black' ? 0.58 : (key === 'construct_gray' ? 0.68 : 0.64);
       }
       diag.iblActive = true;
       diag.iblSource = key;
@@ -722,7 +723,6 @@
       uGiPos: { value: giPosArray },
       uGiCol: { value: giColArray }
     };
-    // OPAQUE floor (transparent: false) so transparent GLB parts NEVER get clipped by transparent sort order!
     const mat = new THREE.ShaderMaterial({
       uniforms,
       transparent: false,
@@ -834,7 +834,6 @@
   deckShadowFloor.rotation.x = -Math.PI / 2; deckShadowFloor.position.y = -0.002; deckShadowFloor.receiveShadow = true; deckShadowFloor.renderOrder = -1; deckShadowFloor.userData.skipRealism = true;
   envGroup.add(deckShadowFloor);
 
-  // Soft Ground Contact Shadow Decals
   const contactShadowGroup = new THREE.Group();
   contactShadowGroup.name = 'APP_CONTACT_SHADOWS';
   scene.add(contactShadowGroup);
@@ -1021,16 +1020,16 @@
   matrixAtmoGroup.add(motePts);
 
   // ====================================================================
-  // 6. PHYSICAL LIGHTING RIG (Adapts to Matrix / Construct / 360 / GLB!)
+  // 6. NATURAL PHYSICAL LIGHTING RIG (Adapts to Matrix / 360 / GLB!)
   // ====================================================================
   const envLightGroup = new THREE.Group();
   envLightGroup.name = 'APP_REALISM_LIGHT_RIG';
   scene.add(envLightGroup);
 
   const skyFillDir = new THREE.DirectionalLight(0xcfe4ff, 0.58); skyFillDir.position.set(-3.2, 3.6, 1.8);
-  const rimDir = new THREE.DirectionalLight(0x34ffa8, 1.45); rimDir.position.set(-2.4, 2.1, -3.6);
-  const groundBounceDir = new THREE.DirectionalLight(0x10e87a, 0.52); groundBounceDir.position.set(0.4, -2.5, 0.6);
-  const floorBouncePt = new THREE.PointLight(0x10e87a, 0.65, 8.0, 1.7); floorBouncePt.position.set(0, 0.25, -1.2);
+  const rimDir = new THREE.DirectionalLight(0x34ffa8, 1.15); rimDir.position.set(-2.4, 2.1, -3.6);
+  const groundBounceDir = new THREE.DirectionalLight(0x10e87a, 0.45); groundBounceDir.position.set(0.4, -2.5, 0.6);
+  const floorBouncePt = new THREE.PointLight(0x10e87a, 0.55, 8.0, 1.7); floorBouncePt.position.set(0, 0.25, -1.2);
   envLightGroup.add(skyFillDir, rimDir, groundBounceDir, floorBouncePt);
 
   function syncLightingForEnv(envName) {
@@ -1059,57 +1058,54 @@
       if (coreHemi) {
         coreHemi.color.copy(customEnvPalette.sky).lerp(new THREE.Color(0xffffff), 0.35);
         coreHemi.groundColor.copy(customEnvPalette.ground);
-        coreHemi.intensity = 0.78;
+        coreHemi.intensity = 0.76;
       }
-      if (coreDir) {
-        coreDir.color.copy(customEnvPalette.key);
-        coreDir.intensity = 1.55;
-      }
-      skyFillDir.color.copy(customEnvPalette.sky); skyFillDir.intensity = 0.55;
-      rimDir.color.copy(customEnvPalette.rim); rimDir.intensity = 1.15;
-      groundBounceDir.color.copy(customEnvPalette.ground); groundBounceDir.intensity = 0.55;
+      if (coreDir) { coreDir.color.copy(customEnvPalette.key); coreDir.intensity = 1.50; }
+      skyFillDir.color.copy(customEnvPalette.sky); skyFillDir.intensity = 0.52;
+      rimDir.color.copy(customEnvPalette.rim); rimDir.intensity = 0.95;
+      groundBounceDir.color.copy(customEnvPalette.ground); groundBounceDir.intensity = 0.48;
       floorBouncePt.intensity = 0.0;
     } else if (envName === 'matrix_black') {
-      if (coreHemi) { coreHemi.color.setHex(0xdbeafe); coreHemi.groundColor.setHex(0x10442e); coreHemi.intensity = 0.52; }
+      if (coreHemi) { coreHemi.color.setHex(0xdbeafe); coreHemi.groundColor.setHex(0x10442e); coreHemi.intensity = 0.56; }
       if (coreDir) { coreDir.color.setHex(0xfff9f0); coreDir.intensity = 1.55; }
       skyFillDir.color.setHex(0xbcd9ff); skyFillDir.intensity = 0.52;
-      rimDir.color.setHex(0x28ffa0); rimDir.intensity = 1.55;
-      groundBounceDir.color.setHex(0x10b981); groundBounceDir.intensity = 0.55;
-      floorBouncePt.color.setHex(0x10e87a); floorBouncePt.intensity = 0.65;
+      rimDir.color.setHex(0x28ffa0); rimDir.intensity = 1.35;
+      groundBounceDir.color.setHex(0x10b981); groundBounceDir.intensity = 0.48;
+      floorBouncePt.color.setHex(0x10e87a); floorBouncePt.intensity = 0.55;
     } else if (envName === 'construct_gray') {
       if (coreHemi) { coreHemi.color.setHex(0xffffff); coreHemi.groundColor.setHex(0xcbd5e1); coreHemi.intensity = 0.85; }
       if (coreDir) { coreDir.color.setHex(0xfffbeb); coreDir.intensity = 1.45; }
       skyFillDir.color.setHex(0xe0f2fe); skyFillDir.intensity = 0.58;
-      rimDir.color.setHex(0xffffff); rimDir.intensity = 0.85;
-      groundBounceDir.color.setHex(0xcbd5e1); groundBounceDir.intensity = 0.48;
+      rimDir.color.setHex(0xffffff); rimDir.intensity = 0.72;
+      groundBounceDir.color.setHex(0xcbd5e1); groundBounceDir.intensity = 0.45;
       floorBouncePt.intensity = 0.0;
     } else {
       if (coreHemi) { coreHemi.color.setHex(0xe2eeff); coreHemi.groundColor.setHex(0x283548); coreHemi.intensity = 0.65; }
       if (coreDir) { coreDir.color.setHex(0xfff7ed); coreDir.intensity = 1.55; }
       skyFillDir.color.setHex(0xbae6fd); skyFillDir.intensity = 0.58;
-      rimDir.color.setHex(0xe0f2fe); rimDir.intensity = 1.15;
-      groundBounceDir.color.setHex(0x33475e); groundBounceDir.intensity = 0.45;
+      rimDir.color.setHex(0xe0f2fe); rimDir.intensity = 0.90;
+      groundBounceDir.color.setHex(0x33475e); groundBounceDir.intensity = 0.42;
       floorBouncePt.intensity = 0.0;
     }
 
     if (renderer) {
       renderer.toneMapping = PHOTO_TONE_MAPPING;
-      renderer.toneMappingExposure = envName === 'construct_gray' ? 0.95 : (envName === 'matrix_black' ? 1.06 : 1.04);
+      renderer.toneMappingExposure = envName === 'construct_gray' ? 0.95 : (envName === 'matrix_black' ? 1.05 : 1.03);
       if (renderer.shadowMap) { renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap; }
       diag.toneMapping = PHOTO_TONE_MAPPING === THREE.AgXToneMapping ? 'AgX' : 'ACESFilmic';
     }
   }
 
   // ====================================================================
-  // 7. OBJECT-LOCKED TACTILE SHADER FOR ALL GLBs (Standard/Phong/Lambert/
-  //    Unlit Basic — Zero Vertex Normal Crashes, 100% Glued to Mesh!)
+  // 7. NATURAL OBJECT-LOCKED TACTILE PBR SHADER (Non-Metallic Real Look!)
   // ====================================================================
   const globalRealismUniforms = {
     uRealism: { value: 1.0 },
     uTime: { value: 0.0 },
     uEnvBounceCol: { value: new THREE.Color(0x00e676) },
     uEnvRimCol: { value: new THREE.Color(0x4dffad) },
-    uBounceStrength: { value: 1.0 },
+    uBounceStrength: { value: 0.75 },
+    uRimStrength: { value: 0.55 },
     uKeyLightDir: { value: new THREE.Vector3(0.45, 0.80, 0.38).normalize() },
     uVRGrain: { value: 0.0 },
     uDetailTex: { value: detailTex },
@@ -1130,8 +1126,8 @@
       opacity: typeof mat.opacity === 'number' ? mat.opacity : 1.0,
       side: mat.side !== undefined ? mat.side : THREE.FrontSide,
       vertexColors: Boolean(mat.vertexColors),
-      roughness: 0.72,
-      metalness: 0.06
+      roughness: 0.78,
+      metalness: 0.0
     });
     upgraded.userData = Object.assign({}, mat.userData || {});
     delete upgraded.userData.realPatched;
@@ -1152,7 +1148,7 @@
     const prevKey = typeof mat.customProgramCacheKey === 'function' ? mat.customProgramCacheKey() : '';
 
     mat.customProgramCacheKey = function () {
-      return (prevKey ? prevKey + '|' : '') + 'wxr_photo_realism_v10_' + (isStd ? 'std' : 'lit');
+      return (prevKey ? prevKey + '|' : '') + 'wxr_photo_realism_v11_' + (isStd ? 'std' : 'lit');
     };
 
     mat.onBeforeCompile = function (shader, r) {
@@ -1165,13 +1161,13 @@
       shader.uniforms.uEnvBounceCol = globalRealismUniforms.uEnvBounceCol;
       shader.uniforms.uEnvRimCol = globalRealismUniforms.uEnvRimCol;
       shader.uniforms.uBounceStrength = globalRealismUniforms.uBounceStrength;
+      shader.uniforms.uRimStrength = globalRealismUniforms.uRimStrength;
       shader.uniforms.uKeyLightDir = globalRealismUniforms.uKeyLightDir;
       shader.uniforms.uVRGrain = globalRealismUniforms.uVRGrain;
       shader.uniforms.uDetailTex = globalRealismUniforms.uDetailTex;
       shader.uniforms.uGiPos = globalRealismUniforms.uGiPos;
       shader.uniforms.uGiCol = globalRealismUniforms.uGiCol;
 
-      // Pass bind-pose `position` (vRealLPos) and world position (vRealWPos) — zero reliance on objectNormal/normal!
       const vertHook = [
         '#include <project_vertex>',
         '  vRealLPos = position;',
@@ -1190,14 +1186,14 @@
         '#include <common>',
         'uniform float uRealism; uniform float uRealTime;',
         'uniform vec3 uEnvBounceCol; uniform vec3 uEnvRimCol;',
-        'uniform float uBounceStrength; uniform vec3 uKeyLightDir; uniform float uVRGrain;',
+        'uniform float uBounceStrength; uniform float uRimStrength; uniform vec3 uKeyLightDir; uniform float uVRGrain;',
         'uniform sampler2D uDetailTex;',
         'uniform vec4 uGiPos[3]; uniform vec4 uGiCol[3];',
         'varying vec3 vRealWPos; varying vec3 vRealLPos;',
         'float realScreenHash(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }'
       ].join('\n');
 
-      // 100% object-locked micro-details using bind-pose vRealLPos + dFdx/dFdy normals!
+      // 100% object-locked micro-detail via bind-pose vRealLPos + subtle organic wear
       const fragColorHook = [
         '#include <color_fragment>',
         'vec3 realLGeomN = normalize(cross(dFdx(vRealLPos), dFdy(vRealLPos)) + vec3(0.0, 1e-6, 0.0));',
@@ -1208,15 +1204,15 @@
         'vec4 realDetB = texture2D(uDetailTex, realBoxUV * 4.80 + vec2(0.37, 0.71));',
         'if (uRealism > 0.5) {',
         '  float smudgeGrime = realDetA.g;',
-        '  float microTone = (realDetA.r - 0.5) * 0.10 + (realDetB.r - 0.5) * 0.07;',
-        '  float scratches = clamp(realDetA.b * 0.30 + realDetB.b * 0.40, 0.0, 1.0);',
-        '  float groundAO = mix(0.62, 1.0, smoothstep(0.0, 0.25, max(0.0, vRealWPos.y)));',
-        '  float underShade = mix(0.84, 1.0, clamp(realWGeomN.y * 0.5 + 0.5, 0.0, 1.0));',
+        '  float microTone = (realDetA.r - 0.5) * 0.06 + (realDetB.r - 0.5) * 0.05;',
+        '  float scuffs = clamp(realDetA.b * 0.25 + realDetB.b * 0.30, 0.0, 1.0);',
+        '  float groundAO = mix(0.68, 1.0, smoothstep(0.0, 0.25, max(0.0, vRealWPos.y)));',
+        '  float underShade = mix(0.86, 1.0, clamp(realWGeomN.y * 0.5 + 0.5, 0.0, 1.0));',
         '  vec3 dN = fwidth(realWGeomN);',
-        '  float curv = clamp(length(dN) * 1.4, 0.0, 1.0);',
-        '  float cavityAO = mix(1.0, 0.74, curv * (1.0 - clamp(realWGeomN.y * 0.5 + 0.5, 0.0, 1.0)));',
-        '  diffuseColor.rgb *= (1.0 + microTone) * mix(0.89, 1.05, smudgeGrime) * groundAO * underShade * cavityAO;',
-        '  diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 1.05 + vec3(0.008), scratches * 0.14);',
+        '  float curv = clamp(length(dN) * 1.2, 0.0, 1.0);',
+        '  float cavityAO = mix(1.0, 0.78, curv * (1.0 - clamp(realWGeomN.y * 0.5 + 0.5, 0.0, 1.0)));',
+        '  diffuseColor.rgb *= (1.0 + microTone) * mix(0.93, 1.04, smudgeGrime) * groundAO * underShade * cavityAO;',
+        '  diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 1.03 + vec3(0.004), scuffs * 0.12);',
         '  for (int i = 0; i < 3; i++) {',
         '    if (uGiCol[i].w > 0.5) {',
         '      vec3 toO = uGiPos[i].xyz - vRealWPos;',
@@ -1225,28 +1221,30 @@
         '      if (dO > rO * 0.45 && dO < rO * 4.2) {',
         '        float sunBlock = smoothstep(0.25, 0.92, dot(toO / dO, uKeyLightDir));',
         '        float prox = exp(-pow((dO - rO * 0.5) / (rO * 1.8), 2.0));',
-        '        vec3 coloredShadow = mix(vec3(0.40), uGiCol[i].rgb * 0.95, 0.58);',
-        '        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * coloredShadow, sunBlock * prox * 0.58);',
+        '        vec3 coloredShadow = mix(vec3(0.42), uGiCol[i].rgb * 0.95, 0.55);',
+        '        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * coloredShadow, sunBlock * prox * 0.54);',
         '      }',
         '    }',
         '  }',
         '}'
       ].join('\n');
 
+      // Gentle roughness variation that NEVER turns matte/organic surfaces into shiny metal!
       const fragRoughHook = [
         '#include <roughnessmap_fragment>',
         'if (uRealism > 0.5) {',
-        '  float smudgeR = (realDetA.g - 0.5) * 0.36;',
-        '  float microR = (realDetB.r - 0.5) * 0.18;',
-        '  float sc = clamp(realDetA.b * 0.30 + realDetB.b * 0.40, 0.0, 1.0);',
-        '  roughnessFactor = clamp(roughnessFactor + smudgeR + microR - sc * 0.07, 0.08, 0.97);',
+        '  float origR = roughnessFactor;',
+        '  float smudgeR = (realDetA.g - 0.5) * 0.14;',
+        '  float microR = (realDetB.r - 0.5) * 0.08;',
+        '  float minClamp = (origR > 0.35) ? 0.40 : 0.08;',
+        '  roughnessFactor = clamp(origR + smudgeR + microR, minClamp, 0.98);',
         '}'
       ].join('\n');
 
       const fragNormHook = [
         '#include <normal_fragment_maps>',
         'if (uRealism > 0.5) {',
-        '  float bumpH = realDetA.a * 0.45 + realDetB.a * 0.55 - clamp(realDetB.b, 0.0, 1.0) * 0.14;',
+        '  float bumpH = realDetA.a * 0.45 + realDetB.a * 0.55 - clamp(realDetB.b, 0.0, 1.0) * 0.08;',
         '  vec3 dPdx = dFdx(vViewPosition);',
         '  vec3 dPdy = dFdy(vViewPosition);',
         '  float dBdx = dFdx(bumpH);',
@@ -1256,26 +1254,27 @@
         '  if (abs(det) > 1e-6) {',
         '    float eyeDistN = length(vViewPosition);',
         (isStd
-          ? '    float bumpAmp = mix(0.08, 0.22, smoothstep(0.12, 0.90, roughnessFactor)) * (1.0 - smoothstep(6.0, 18.0, eyeDistN) * 0.6);'
-          : '    float bumpAmp = 0.16 * (1.0 - smoothstep(6.0, 18.0, eyeDistN) * 0.6);'),
-        '    normal = normalize(normal - (surfGrad / det) * bumpAmp * 0.015);',
+          ? '    float bumpAmp = mix(0.04, 0.14, smoothstep(0.15, 0.90, roughnessFactor)) * (1.0 - smoothstep(6.0, 18.0, eyeDistN) * 0.6);'
+          : '    float bumpAmp = 0.10 * (1.0 - smoothstep(6.0, 18.0, eyeDistN) * 0.6);'),
+        '    normal = normalize(normal - (surfGrad / det) * bumpAmp * 0.012);',
         '  }',
         '}'
       ].join('\n');
 
+      // Tight outer rim + natural floor bounce + mutual colored GI + SSS (NO metallic shell wash!)
       const fragEmissiveHook = [
         '#include <emissivemap_fragment>',
         'if (uRealism > 0.5) {',
         '  vec3 wn = normalize((vec4(normal, 0.0) * viewMatrix).xyz + vec3(0.0, 1e-6, 0.0));',
         '  vec3 Vdir = normalize(vViewPosition);',
         '  float NdotV = clamp(abs(dot(normalize(normal), Vdir)), 0.0, 1.0);',
-        '  float floorProx = 1.0 - smoothstep(0.0, 0.90, max(0.0, vRealWPos.y));',
+        '  float floorProx = 1.0 - smoothstep(0.0, 0.85, max(0.0, vRealWPos.y));',
         '  float downward = clamp(-wn.y * 0.72 + 0.28, 0.0, 1.0);',
-        '  vec3 bounceLight = uEnvBounceCol * mix(vec3(0.30), diffuseColor.rgb, 0.68) * floorProx * downward * 0.52 * uBounceStrength;',
-        '  float rimCore = pow(1.0 - NdotV, 2.7);',
-        '  float rimHalo = pow(1.0 - NdotV, 1.7) * 0.26;',
-        '  vec3 edgeCol = mix(uEnvRimCol, vec3(0.84, 1.0, 0.92), rimCore * 0.60);',
-        '  vec3 rimGlow = edgeCol * (rimCore * 1.18 + rimHalo) * uBounceStrength;',
+        '  vec3 bounceLight = uEnvBounceCol * diffuseColor.rgb * floorProx * downward * 0.42 * uBounceStrength;',
+        // Tight grazing rim edge only (does not turn the front of matte faces into chrome!)
+        '  float rimCore = pow(1.0 - NdotV, 4.2);',
+        '  vec3 edgeCol = mix(uEnvRimCol, vec3(0.84, 1.0, 0.92), rimCore * 0.50);',
+        '  vec3 rimGlow = edgeCol * rimCore * uRimStrength;',
         '  vec3 mutualGI = vec3(0.0);',
         '  for (int i = 0; i < 3; i++) {',
         '    if (uGiCol[i].w > 0.5) {',
@@ -1285,12 +1284,12 @@
         '      if (dO > rO * 0.45 && dO < rO * 4.2) {',
         '        float facing = clamp(dot(wn, toO / dO) * 0.65 + 0.35, 0.0, 1.0);',
         '        float falloff = exp(-pow(dO / (rO * 2.0), 1.8));',
-        '        mutualGI += uGiCol[i].rgb * mix(vec3(0.30), diffuseColor.rgb, 0.62) * facing * falloff * 0.78;',
+        '        mutualGI += uGiCol[i].rgb * mix(vec3(0.26), diffuseColor.rgb, 0.68) * facing * falloff * 0.65;',
         '      }',
         '    }',
         '  }',
         '  float wrapL = clamp((dot(wn, uKeyLightDir) + 0.45) / 1.45, 0.0, 1.0);',
-        '  vec3 sssTint = diffuseColor.rgb * vec3(1.16, 0.88, 0.74) * wrapL * pow(1.0 - NdotV, 2.2) * 0.13;',
+        '  vec3 sssTint = diffuseColor.rgb * vec3(1.16, 0.88, 0.74) * wrapL * pow(1.0 - NdotV, 2.8) * 0.12;',
         '  totalEmissiveRadiance += bounceLight + rimGlow + mutualGI + sssTint;',
         '}'
       ].join('\n');
@@ -1299,12 +1298,11 @@
         'if (uRealism > 0.5) {',
         '  vec3 lgV = normalize(cameraPosition - vRealWPos);',
         '  float lgNV = clamp(abs(dot(realWGeomN, lgV)), 0.0, 1.0);',
-        '  float lgRim = pow(1.0 - lgNV, 2.8);',
+        '  float lgRim = pow(1.0 - lgNV, 4.2);',
         '  float lgFloor = 1.0 - smoothstep(0.0, 0.85, max(0.0, vRealWPos.y));',
         '  float lgDown = clamp(-realWGeomN.y * 0.72 + 0.28, 0.0, 1.0);',
-        '  vec3 lgEdge = mix(uEnvRimCol, vec3(0.84, 1.0, 0.92), lgRim * 0.6);',
-        '  gl_FragColor.rgb += lgEdge * (lgRim * 1.05 + pow(1.0 - lgNV, 1.8) * 0.20) * uBounceStrength;',
-        '  gl_FragColor.rgb += uEnvBounceCol * mix(vec3(0.28), gl_FragColor.rgb, 0.68) * lgFloor * lgDown * 0.45 * uBounceStrength;',
+        '  gl_FragColor.rgb += uEnvRimCol * lgRim * uRimStrength;',
+        '  gl_FragColor.rgb += uEnvBounceCol * gl_FragColor.rgb * lgFloor * lgDown * 0.38 * uBounceStrength;',
         '}'
       ].join('\n');
 
@@ -1315,8 +1313,8 @@
         '  float gG = realScreenHash(cell + fract(uRealTime * 19.7) * 97.0 + 13.7) - 0.5;',
         '  float gB = realScreenHash(cell + fract(uRealTime * 19.7) * 97.0 + 29.3) - 0.5;',
         '  float lum = dot(gl_FragColor.rgb, vec3(0.299, 0.587, 0.114));',
-        '  float amp = mix(0.030, 0.010, clamp(lum * 1.3, 0.0, 1.0));',
-        '  gl_FragColor.rgb = clamp(gl_FragColor.rgb + mix(vec3(gG), vec3(gR, gG, gB), 0.30) * amp, 0.0, 1.0);',
+        '  float amp = mix(0.032, 0.011, clamp(lum * 1.3, 0.0, 1.0));',
+        '  gl_FragColor.rgb = clamp(gl_FragColor.rgb + mix(vec3(gG), vec3(gR, gG, gB), 0.32) * amp, 0.0, 1.0);',
         '}',
         '#include <dithering_fragment>'
       ].join('\n');
@@ -1393,7 +1391,7 @@
 
   // ====================================================================
   // 8. UNIVERSAL OPTICAL POST-PROCESSING:
-  //    Desktop FBO + Per-Eye Layer-Isolated WebXR Stereo FBO (VR & AR!)
+  //    Desktop FBO + Per-Eye `onBeforeRender` WebXR Stereo FBO (VR & AR!)
   // ====================================================================
   let canHalfFloat = false;
   let hasDepthTex = false;
@@ -1431,9 +1429,11 @@
   let bloomExtractMat = null, bloomBlurMat = null, postCompositeMat = null;
 
   let xrEyeRT = [null, null];
-  let postSceneXR = null;
-  let xrQuads = [null, null];
-  let xrMats = [null, null];
+  let postSceneXR = null, postQuadXR = null, xrPostMat = null;
+  const xrEyeParams = [
+    { rt: null, hasDepth: false, projA: -1.0005, projB: -0.06, tanHalf: 0.637, aspect: 1.0 },
+    { rt: null, hasDepth: false, projA: -1.0005, projB: -0.06, tanHalf: 0.637, aspect: 1.0 }
+  ];
 
   function buildCompositeMaterial() {
     return new THREE.ShaderMaterial({
@@ -1441,7 +1441,7 @@
       uniforms: {
         tScene: { value: emptyTex }, tDepth: { value: emptyTex }, tBloom: { value: emptyTex },
         uTexel: { value: new THREE.Vector2(1 / 1280, 1 / 720) }, uTime: { value: 0 },
-        uExposure: { value: 1.10 }, uBloomStrength: { value: 0.36 },
+        uExposure: { value: 1.08 }, uBloomStrength: { value: 0.34 },
         uHasDepth: { value: 0.0 }, uDofEnabled: { value: 1.0 }, uSsaoEnabled: { value: 1.0 },
         uIsAR: { value: 0.0 }, uIsXR: { value: 0.0 },
         uProjA: { value: -1.0005 }, uProjB: { value: -0.06 },
@@ -1460,18 +1460,18 @@
         'varying vec2 vUv;',
 
         'float randHash(vec2 p){ vec3 p3=fract(vec3(p.xyx)*0.1031); p3+=dot(p3,p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }',
-        // Exact projection-matrix view distance (works identically for Desktop AND asymmetric WebXR eye frustums!)
         'float getViewDist(vec2 uv){',
         '  float z = texture2D(tDepth, clamp(uv, 0.001, 0.999)).x;',
         '  float denom = (2.0 * z - 1.0) + uProjA;',
-        '  return clamp(uProjB / (denom - sign(denom) * 1e-6 - (denom == 0.0 ? 1e-6 : 0.0)), 0.03, 120.0);',
+        '  if (abs(denom) < 1e-6) denom = (denom >= 0.0 ? 1e-6 : -1e-6);',
+        '  return clamp(uProjB / denom, 0.03, 120.0);',
         '}',
         'vec3 getViewPos(vec2 uv, float d){ vec2 ndc = uv * 2.0 - 1.0; return vec3(ndc.x * d * uTanHalfFov * uAspect, ndc.y * d * uTanHalfFov, -d); }',
 
         'float computeCoC(float d){',
-        '  float nearZone = clamp((uFocusDist * 0.82 - d) / max(0.18, uFocusDist * 0.40), 0.0, 1.0);',
-        '  float farZone = clamp((d - uFocusDist * 1.10) / max(0.40, uFocusDist * 0.72), 0.0, 1.0);',
-        '  return max(nearZone * 0.92, pow(farZone, 0.72));',
+        '  float nearZone = clamp((uFocusDist * 0.84 - d) / max(0.16, uFocusDist * 0.36), 0.0, 1.0);',
+        '  float farZone = clamp((d - uFocusDist * 1.08) / max(0.35, uFocusDist * 0.65), 0.0, 1.0);',
+        '  return max(nearZone * 0.95, pow(farZone, 0.70));',
         '}',
 
         'vec3 agxApprox(vec3 val){',
@@ -1484,7 +1484,7 @@
         'void main(){',
         '  vec2 centered = vUv - 0.5;',
         '  float r2 = dot(centered, centered);',
-        '  vec2 lensUV = clamp(vUv - centered * (r2 * (uIsXR > 0.5 ? 0.0025 : 0.010)), 0.001, 0.999);',
+        '  vec2 lensUV = clamp(vUv - centered * (r2 * (uIsXR > 0.5 ? 0.0025 : 0.009)), 0.001, 0.999);',
 
         '  float edgeCA = pow(clamp(length(centered) * 1.6, 0.0, 1.0), 2.2) * (uIsXR > 0.5 ? 0.0007 : 0.0014);',
         '  vec2 caDir = normalize(centered + 0.0001) * edgeCA;',
@@ -1505,9 +1505,9 @@
         // 1. GOLDEN-ANGLE BOKEH DEPTH BLUR (Desktop + WebXR Per-Eye!)
         '    if (uDofEnabled > 0.5) {',
         '      float coc = computeCoC(centerDepth);',
-        '      if (coc > 0.02) {',
-        '        float rs = 1.0 / max(uTexel.y * 880.0, 0.5);',
-        '        float maxPx = (uIsXR > 0.5 ? 14.0 : 16.5) * coc * rs * uDofStrength;',
+        '      if (coc > 0.015) {',
+        '        float rs = 1.0 / max(uTexel.y * 850.0, 0.5);',
+        '        float maxPx = (uIsXR > 0.5 ? 16.0 : 18.0) * coc * rs * uDofStrength;',
         '        vec2 bokehStep = uTexel * maxPx;',
         '        float rotAng = randHash(gl_FragCoord.xy) * 6.283185;',
         '        vec4 acc = colA;',
@@ -1525,7 +1525,7 @@
         '          acc += tapSamp * w;',
         '          wSum += w;',
         '        }',
-        '        colA = mix(colA, acc / wSum, smoothstep(0.02, 0.28, coc));',
+        '        colA = mix(colA, acc / wSum, smoothstep(0.015, 0.25, coc));',
         '      }',
         '    }',
 
@@ -1558,9 +1558,9 @@
         '    }',
         '  }',
 
-        // 3. 7-TAP SHUTTER MOTION BLUR (Desktop + WebXR Per-Eye!)
+        // 3. 7-TAP SHUTTER MOTION BLUR
         '  float mLen = length(uMotionVec);',
-        '  if (mLen > 0.0004) {',
+        '  if (mLen > 0.0003) {',
         '    vec4 mAcc = colA * 0.28;',
         '    mAcc += texture2D(tScene, clamp(lensUV + uMotionVec * 0.30, 0.001, 0.999)) * 0.17;',
         '    mAcc += texture2D(tScene, clamp(lensUV - uMotionVec * 0.30, 0.001, 0.999)) * 0.17;',
@@ -1586,7 +1586,7 @@
         '  float gR = randHash(gCell + tSeed) - 0.5;',
         '  float gG = randHash(gCell + tSeed + 19.7) - 0.5;',
         '  float gB = randHash(gCell + tSeed + 41.3) - 0.5;',
-        '  float grainAmp = mix(0.032, 0.011, clamp(lum * 1.35, 0.0, 1.0)) * uGrainScale;',
+        '  float grainAmp = mix(0.036, 0.013, clamp(lum * 1.35, 0.0, 1.0)) * uGrainScale;',
         '  graded += mix(vec3(gG), vec3(gR, gG, gB), 0.34) * grainAmp;',
 
         '  float outAlpha = (uIsAR > 0.5) ? clamp(colA.a, 0.0, 1.0) : 1.0;',
@@ -1604,7 +1604,7 @@
 
     bloomExtractMat = new THREE.ShaderMaterial({
       depthTest: false, depthWrite: false,
-      uniforms: { tScene: { value: emptyTex }, uTexel: { value: new THREE.Vector2(1 / 512, 1 / 512) }, uThreshold: { value: 0.62 } },
+      uniforms: { tScene: { value: emptyTex }, uTexel: { value: new THREE.Vector2(1 / 512, 1 / 512) }, uThreshold: { value: 0.65 } },
       vertexShader: quadVert,
       fragmentShader: [
         'uniform sampler2D tScene; uniform vec2 uTexel; uniform float uThreshold; varying vec2 vUv;',
@@ -1646,17 +1646,12 @@
     postQuad.frustumCulled = false;
     postScene.add(postQuad);
 
+    // Single Layer-0 Quad for WebXR whose `onBeforeRender` swaps Eye 0 / Eye 1 textures per eye draw call!
     postSceneXR = new THREE.Scene();
-    const xrGeo = new THREE.PlaneGeometry(2, 2);
-    xrMats[0] = buildCompositeMaterial();
-    xrMats[1] = buildCompositeMaterial();
-    xrQuads[0] = new THREE.Mesh(xrGeo, xrMats[0]);
-    xrQuads[1] = new THREE.Mesh(xrGeo, xrMats[1]);
-    xrQuads[0].frustumCulled = false;
-    xrQuads[1].frustumCulled = false;
-    xrQuads[0].layers.set(1);
-    xrQuads[1].layers.set(2);
-    postSceneXR.add(xrQuads[0], xrQuads[1]);
+    xrPostMat = buildCompositeMaterial();
+    postQuadXR = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), xrPostMat);
+    postQuadXR.frustumCulled = false;
+    postSceneXR.add(postQuadXR);
   }
 
   function createRenderTargetWithDepth(sw, sh) {
@@ -1724,7 +1719,7 @@
     if (!postState.bloomEnabled) return;
     bloomExtractMat.uniforms.tScene.value = srcRT.texture;
     bloomExtractMat.uniforms.uTexel.value.set(1 / srcRT.width, 1 / srcRT.height);
-    bloomExtractMat.uniforms.uThreshold.value = currentEnv === 'construct_gray' ? 0.88 : (canHalfFloat ? 0.62 : 0.50);
+    bloomExtractMat.uniforms.uThreshold.value = currentEnv === 'construct_gray' ? 0.88 : (canHalfFloat ? 0.65 : 0.52);
     postQuad.material = bloomExtractMat;
     renderer.setRenderTarget(bloomRT_A);
     origRendererState.renderFn.call(renderer, postScene, postCam);
@@ -1759,8 +1754,8 @@
     cu.uIsAR.value = isAR ? 1.0 : 0.0;
     cu.uTexel.value.set(1 / rt.width, 1 / rt.height);
     cu.uTime.value = performance.now() * 0.001;
-    cu.uExposure.value = currentEnv === 'construct_gray' ? 0.96 : (currentEnv === 'matrix_black' ? 1.12 : 1.08);
-    cu.uBloomStrength.value = (!isXR && postState.bloomEnabled) ? (currentEnv === 'matrix_black' ? 0.42 : 0.24) : 0.0;
+    cu.uExposure.value = currentEnv === 'construct_gray' ? 0.96 : (currentEnv === 'matrix_black' ? 1.10 : 1.06);
+    cu.uBloomStrength.value = (!isXR && postState.bloomEnabled) ? (currentEnv === 'matrix_black' ? 0.38 : 0.22) : 0.0;
     cu.uProjA.value = projA;
     cu.uProjB.value = projB;
     cu.uTanHalfFov.value = tanHalf;
@@ -1774,6 +1769,7 @@
   }
 
   const tmpSizeVec = new THREE.Vector2();
+  const noop = function () {};
   if (renderer && origRendererState) {
     renderer.render = function (targetScene, targetCam) {
       const inXR = Boolean(renderer.xr && renderer.xr.isPresenting);
@@ -1782,7 +1778,7 @@
 
       diag.xrActive = inXR;
 
-      // 1) UNIVERSAL PER-EYE WEBXR POST-PROCESSING (VR & AR — Depth Blur, Motion Blur, SSAO/GI, Grain!)
+      // 1) UNIVERSAL PER-EYE WEBXR POST-PROCESSING (Layer 0 Quad + `onBeforeRender` eye swap!)
       if (inXR && realismEnabled && postState.enabled && postState.xrPostEnabled && !postState.insideRender && curTarget === null && targetScene === scene) {
         try { if (targetCam && typeof renderer.xr.updateCamera === 'function') renderer.xr.updateCamera(targetCam); } catch (_) {}
         const xrCam = renderer.xr.getCamera();
@@ -1793,10 +1789,8 @@
         if (cams.length >= 1 && cams[0]) {
           postState.insideRender = true;
           const prevXR = renderer.xr.enabled;
-          const prevAutoUpdate = renderer.xr.cameraAutoUpdate;
           const prevAutoClear = renderer.autoClear;
           const prevTM = renderer.toneMapping;
-          const prevMasks = cams.map((c) => c.layers.mask);
 
           try {
             initPostResources();
@@ -1817,30 +1811,58 @@
               const ew = (eyeCam.viewport && eyeCam.viewport.z > 16) ? eyeCam.viewport.z : fallbackW;
               const eh = (eyeCam.viewport && eyeCam.viewport.w > 16) ? eyeCam.viewport.w : fallbackH;
               const rt = ensureXREyeTarget(i, ew, eh);
-              eyeCam.layers.enable(0);
               renderer.setRenderTarget(rt);
               renderer.clear();
               origRendererState.renderFn.call(renderer, scene, eyeCam);
 
-              if (applyCompositeCameraUniforms(xrMats[i], eyeCam, rt, ew / Math.max(1, eh), true, inAR)) anyDepth = true;
+              const pe = eyeCam.projectionMatrix ? eyeCam.projectionMatrix.elements : null;
+              const hd = Boolean(hasDepthTex && rt.depthTexture);
+              if (hd) anyDepth = true;
+              xrEyeParams[i].rt = rt;
+              xrEyeParams[i].hasDepth = hd;
+              xrEyeParams[i].projA = pe ? pe[10] : -1.0005;
+              xrEyeParams[i].projB = pe ? pe[14] : -0.06;
+              xrEyeParams[i].tanHalf = pe ? (1.0 / Math.max(0.1, Math.abs(pe[5]))) : 0.637;
+              xrEyeParams[i].aspect = ew / Math.max(1, eh);
             }
 
-            if (eyeCount === 1) {
-              xrQuads[0].visible = true; xrQuads[1].visible = false;
-              xrQuads[0].layers.set(0); cams[0].layers.enable(0);
-            } else {
-              xrQuads[0].visible = true; xrQuads[1].visible = true;
-              xrQuads[0].layers.set(1); xrQuads[1].layers.set(2);
-              cams[0].layers.set(1); cams[1].layers.set(2);
-            }
+            // `onBeforeRender` fires per-eye inside WebGLRenderer.render(postSceneXR, postCam) BEFORE uniform upload!
+            let eyesDrawnThisFrame = 0;
+            postQuadXR.onBeforeRender = function (_r, _s, activeEyeCam) {
+              const idx = (eyeCount > 1 && activeEyeCam === cams[1]) ? 1 : 0;
+              const ep = xrEyeParams[idx];
+              const cu = xrPostMat.uniforms;
+              cu.tScene.value = ep.rt.texture;
+              cu.tBloom.value = emptyTex;
+              cu.tDepth.value = ep.hasDepth ? ep.rt.depthTexture : emptyTex;
+              cu.uHasDepth.value = ep.hasDepth ? 1.0 : 0.0;
+              cu.uDofEnabled.value = postState.dofEnabled ? 1.0 : 0.0;
+              cu.uSsaoEnabled.value = postState.ssaoEnabled ? 1.0 : 0.0;
+              cu.uIsXR.value = 1.0;
+              cu.uIsAR.value = inAR ? 1.0 : 0.0;
+              cu.uTexel.value.set(1 / ep.rt.width, 1 / ep.rt.height);
+              cu.uTime.value = performance.now() * 0.001;
+              cu.uExposure.value = currentEnv === 'construct_gray' ? 0.96 : (currentEnv === 'matrix_black' ? 1.10 : 1.06);
+              cu.uBloomStrength.value = 0.0;
+              cu.uProjA.value = ep.projA;
+              cu.uProjB.value = ep.projB;
+              cu.uTanHalfFov.value = ep.tanHalf;
+              cu.uAspect.value = ep.aspect;
+              cu.uFocusDist.value = postState.focusDist;
+              cu.uMotionVec.value.copy(postState.motionBlurEnabled ? postState.motionVec : tmpSizeVec.set(0, 0));
+              cu.uDofStrength.value = TUNE.dofStrength;
+              cu.uGrainScale.value = TUNE.grainScale;
+              cu.uBloomScale.value = TUNE.bloomScale;
+              eyesDrawnThisFrame++;
+            };
 
             renderer.toneMapping = prevTM;
             renderer.autoClear = prevAutoClear;
-            renderer.xr.cameraAutoUpdate = false;
             renderer.xr.enabled = prevXR;
             renderer.setRenderTarget(null);
             origRendererState.renderFn.call(renderer, postSceneXR, postCam);
 
+            diag.xrPostEyesDrawn = eyesDrawnThisFrame;
             diag.postMode = inAR ? 'xr_ar_per_eye_fbo' : 'xr_vr_per_eye_fbo';
             diag.ssaoGiActive = anyDepth && postState.ssaoEnabled;
             diag.dofActive = anyDepth && postState.dofEnabled;
@@ -1850,8 +1872,7 @@
           } catch (err) {
             diag.lastError = 'XRPost: ' + err.message;
           } finally {
-            for (let i = 0; i < cams.length; i++) cams[i].layers.mask = prevMasks[i];
-            renderer.xr.cameraAutoUpdate = prevAutoUpdate;
+            if (postQuadXR) postQuadXR.onBeforeRender = noop;
             renderer.autoClear = prevAutoClear;
             renderer.toneMapping = prevTM;
             renderer.xr.enabled = prevXR;
@@ -1976,7 +1997,6 @@
         scene.add(envCubeCam);
       }
 
-      // Extract dominant colors from GLB materials/lights for matching GI & rim lighting
       let r = 0, g = 0, b = 0, cnt = 0;
       glbRoot.traverse((obj) => {
         if (obj.isMesh && obj.material) {
@@ -1995,7 +2015,6 @@
         customEnvPalette.active = true;
       }
 
-      // Temporarily hide dynamic entities so cubemap IBL captures ONLY the GLB environment!
       const hiddenEnts = [];
       if (APP.entities) {
         for (const ent of APP.entities) {
@@ -2071,19 +2090,23 @@
     if ((String(currentEnv).startsWith('360:') || isGLBEnv) && customEnvPalette.active) {
       globalRealismUniforms.uEnvBounceCol.value.copy(customEnvPalette.ground);
       globalRealismUniforms.uEnvRimCol.value.copy(customEnvPalette.rim);
-      globalRealismUniforms.uBounceStrength.value = 0.72;
+      globalRealismUniforms.uBounceStrength.value = 0.65;
+      globalRealismUniforms.uRimStrength.value = 0.25;
     } else if (showMatrix) {
       globalRealismUniforms.uEnvBounceCol.value.setHex(0x10ef84);
       globalRealismUniforms.uEnvRimCol.value.setHex(0x5effb8);
-      globalRealismUniforms.uBounceStrength.value = 1.05;
+      globalRealismUniforms.uBounceStrength.value = 0.90;
+      globalRealismUniforms.uRimStrength.value = 0.72;
     } else if (showConstruct) {
       globalRealismUniforms.uEnvBounceCol.value.setHex(0xe2e8f0);
       globalRealismUniforms.uEnvRimCol.value.setHex(0xffffff);
-      globalRealismUniforms.uBounceStrength.value = 0.55;
+      globalRealismUniforms.uBounceStrength.value = 0.45;
+      globalRealismUniforms.uRimStrength.value = 0.16;
     } else {
       globalRealismUniforms.uEnvBounceCol.value.setHex(0x64748b);
       globalRealismUniforms.uEnvRimCol.value.setHex(0xe0f2fe);
-      globalRealismUniforms.uBounceStrength.value = 0.65;
+      globalRealismUniforms.uBounceStrength.value = 0.50;
+      globalRealismUniforms.uRimStrength.value = 0.20;
     }
 
     scene.fog = null;
@@ -2113,21 +2136,27 @@
     syncFloorVisibility(0.05);
     APP.emit?.('visual:env_changed', currentEnv);
     APP.toolbar?.syncState?.();
+    updateEnvPickerUI();
     logDiag('env_changed', { env: currentEnv });
   }
 
   async function resolveAssetUrl(query, exts, mapRef) {
-    const key = String(query || '').replace(/\.[^.]+$/, '').toLowerCase().trim();
+    const raw = String(query || '').trim();
+    const base = raw.replace(/\.[^.]+$/, '');
+    const key = base.toLowerCase();
     if (!key) return null;
     if (mapRef) {
       const exact = mapRef.get(key);
       if (exact) return exact.url;
       for (const rec of mapRef.values()) if (rec.cleanName.includes(key)) return rec.url;
     }
-    const enc = encodeURIComponent(key);
-    for (const ext of exts) {
-      for (const p of [`./assets/${enc}.${ext}`, `./${enc}.${ext}`]) {
-        try { const h = await fetch(p, { method: 'HEAD' }); if (h.ok) return p; } catch (_) {}
+    const candidates = base === key ? [key] : [base, key];
+    for (const nm of candidates) {
+      const enc = encodeURIComponent(nm);
+      for (const ext of exts) {
+        for (const p of [`./assets/${enc}.${ext}`, `./${enc}.${ext}`]) {
+          try { const h = await fetch(p, { method: 'HEAD' }); if (h.ok) return p; } catch (_) {}
+        }
       }
     }
     return null;
@@ -2170,7 +2199,6 @@
         const size = new THREE.Vector3(), center = new THREE.Vector3();
         box.getSize(size); box.getCenter(center);
         const maxDim = Math.max(size.x, size.y, size.z) || 1;
-        // Scale small models up to room-scale (~14m), preserve already room-scale scenes
         if (maxDim < 4.5) root.scale.multiplyScalar(14.0 / maxDim);
         root.updateMatrixWorld(true);
         const box2 = new THREE.Box3().setFromObject(root);
@@ -2194,6 +2222,7 @@
 
       APP.emit?.('visual:env_changed', currentEnv);
       APP.toolbar?.syncState?.();
+      updateEnvPickerUI();
       APP.ui?.setStatus?.('Ready', 'ok');
       logDiag('glb_env_loaded', { env: currentEnv });
       return { ok: true, env: currentEnv };
@@ -2215,7 +2244,6 @@
     else if (clean === 'default' || clean === 'passthrough') target = 'default';
 
     if (!target) {
-      // Try resolving as a GLB environment first, then 360 image from /assets/ or imports!
       const glbUrl = await resolveAssetUrl(clean, ['glb', 'gltf'], APP.importedGLBs);
       if (glbUrl) return await setGLBEnvironment(clean);
       const imgUrl = await resolveAssetUrl(clean, ['jpg', 'jpeg', 'png', 'webp'], APP.importedImages);
@@ -2234,10 +2262,103 @@
   }
 
   // ====================================================================
-  // 10. REALISM TOGGLE BUTTON
+  // 10. REALISM TOGGLE + ASSET ENVIRONMENT PICKER UI
   // ====================================================================
-  let realismBtn = null;
+  let realismBtn = null, envBtn = null, envMenu = null;
+
+  function updateEnvPickerUI() {
+    if (envBtn) {
+      const inXR = Boolean(renderer && renderer.xr && renderer.xr.isPresenting);
+      envBtn.style.display = inXR ? 'none' : 'flex';
+      const label = currentEnv.length > 18 ? currentEnv.slice(0, 17) + '…' : currentEnv;
+      envBtn.textContent = 'Env: ' + label;
+    }
+  }
+
+  function populateEnvMenu() {
+    if (!envMenu) return;
+    envMenu.innerHTML = '';
+
+    const addHeader = (txt) => {
+      const h = document.createElement('div');
+      h.textContent = txt;
+      Object.assign(h.style, { fontSize: '10px', textTransform: 'uppercase', color: '#94a3b8', fontWeight: '700', padding: '6px 8px 2px' });
+      envMenu.appendChild(h);
+    };
+    const addItem = (label, active, onClick) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = label;
+      Object.assign(b.style, {
+        width: '100%', textAlign: 'left', padding: '6px 9px', borderRadius: '7px', border: 'none',
+        background: active ? 'rgba(0, 230, 130, 0.22)' : 'transparent',
+        color: active ? '#6ee7b7' : '#e2e8f0', fontSize: '12px', fontWeight: '600', cursor: 'pointer'
+      });
+      b.onmouseenter = () => { if (!active) b.style.background = 'rgba(255,255,255,0.08)'; };
+      b.onmouseleave = () => { if (!active) b.style.background = 'transparent'; };
+      b.onclick = async (e) => {
+        e.stopPropagation();
+        envMenu.style.display = 'none';
+        await onClick();
+      };
+      envMenu.appendChild(b);
+    };
+
+    addHeader('Built-in Environments');
+    addItem('Default Studio / AR', currentEnv === 'default', () => setEnvironment('default'));
+    addItem('Matrix Black', currentEnv === 'matrix_black', () => setEnvironment('matrix_black'));
+    addItem('Construct Gray', currentEnv === 'construct_gray', () => setEnvironment('construct_gray'));
+
+    const glbs = APP.importedGLBs ? Array.from(APP.importedGLBs.values()) : [];
+    if (glbs.length) {
+      addHeader('GLB Scenes (/assets/)');
+      for (const rec of glbs) {
+        addItem('🌐 ' + rec.name, currentEnv === 'glb:' + rec.cleanName, () => setGLBEnvironment(rec.cleanName));
+      }
+    }
+
+    const imgs = APP.importedImages ? Array.from(APP.importedImages.values()) : [];
+    if (imgs.length) {
+      addHeader('360° Sky Images (/assets/)');
+      for (const rec of imgs) {
+        addItem('🖼️ ' + rec.name, currentEnv === '360:' + rec.cleanName, () => set360Environment(rec.cleanName));
+      }
+    }
+
+    const sep = document.createElement('div');
+    sep.style.cssText = 'height:1px;background:rgba(255,255,255,0.12);margin:6px 0;';
+    envMenu.appendChild(sep);
+
+    const fileLbl = document.createElement('label');
+    fileLbl.textContent = '+ Pick Local Env (.glb / 360 .jpg)';
+    Object.assign(fileLbl.style, {
+      display: 'block', padding: '6px 9px', borderRadius: '7px', background: 'rgba(56, 189, 248, 0.16)',
+      color: '#7dd3fc', fontSize: '11px', fontWeight: '700', cursor: 'pointer', textAlign: 'center'
+    });
+    const fileInp = document.createElement('input');
+    fileInp.type = 'file';
+    fileInp.accept = '.glb,.gltf,.jpg,.jpeg,.png,.webp';
+    fileInp.style.display = 'none';
+    fileInp.onchange = async (e) => {
+      const f = e.target.files?.[0];
+      if (!f) return;
+      envMenu.style.display = 'none';
+      const url = URL.createObjectURL(f);
+      const clean = f.name.replace(/\.[^.]+$/, '').toLowerCase().trim();
+      if (/\.(glb|gltf)$/i.test(f.name)) {
+        APP.importedGLBs?.set(clean, { name: f.name, cleanName: clean, url, ext: 'glb' });
+        await setGLBEnvironment(url);
+      } else {
+        APP.importedImages?.set(clean, { name: f.name, cleanName: clean, url, ext: 'img' });
+        await set360Environment(url);
+      }
+    };
+    fileLbl.appendChild(fileInp);
+    envMenu.appendChild(fileLbl);
+  }
+
   function updateRealismButtonUI() {
+    updateEnvPickerUI();
     if (!realismBtn) return;
     const inXR = Boolean(renderer && renderer.xr && renderer.xr.isPresenting);
     realismBtn.style.display = inXR ? 'none' : 'flex';
@@ -2256,9 +2377,48 @@
   }
 
   function createRealismToggleButton() {
-    const existing = document.getElementById('wxr-realism-toggle-btn');
-    if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+    ['wxr-realism-toggle-btn', 'wxr-env-picker-btn', 'wxr-env-picker-menu'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+    });
     if (!document.body) return;
+
+    const eBtn = document.createElement('button');
+    eBtn.id = 'wxr-env-picker-btn'; eBtn.type = 'button'; eBtn.title = 'Choose Environment (Built-in, GLB Scene, or 360° Asset)';
+    Object.assign(eBtn.style, {
+      position: 'fixed', bottom: '56px', right: '16px', zIndex: '9999',
+      display: 'flex', alignItems: 'center', gap: '6px', padding: '7px 12px',
+      borderRadius: '999px', border: '1px solid rgba(56, 189, 248, 0.55)',
+      background: 'rgba(10, 18, 30, 0.82)', backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)',
+      color: '#e0f2fe', fontFamily: 'system-ui, -apple-system, sans-serif', fontSize: '12px',
+      fontWeight: '600', cursor: 'pointer', boxShadow: '0 4px 16px rgba(0,0,0,0.4)', userSelect: 'none'
+    });
+
+    const menu = document.createElement('div');
+    menu.id = 'wxr-env-picker-menu';
+    Object.assign(menu.style, {
+      position: 'fixed', bottom: '94px', right: '16px', zIndex: '10000',
+      display: 'none', flexDirection: 'column', gap: '2px', minWidth: '230px', maxHeight: '320px', overflowY: 'auto',
+      padding: '8px', borderRadius: '12px', border: '1px solid rgba(56, 189, 248, 0.45)',
+      background: 'rgba(8, 15, 26, 0.94)', backdropFilter: 'blur(12px)', WebkitBackdropFilter: 'blur(12px)',
+      boxShadow: '0 10px 30px rgba(0,0,0,0.55)', fontFamily: 'system-ui, -apple-system, sans-serif'
+    });
+
+    eBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (menu.style.display === 'flex') { menu.style.display = 'none'; return; }
+      if ((!APP.importedGLBs || APP.importedGLBs.size === 0) && (!APP.importedImages || APP.importedImages.size === 0)) {
+        try { await APP.scanRepoAssets?.(); } catch (_) {}
+      }
+      populateEnvMenu();
+      menu.style.display = 'flex';
+    });
+
+    document.body.appendChild(menu);
+    document.body.appendChild(eBtn);
+    envBtn = eBtn;
+    envMenu = menu;
+
     const btn = document.createElement('button');
     btn.id = 'wxr-realism-toggle-btn'; btn.type = 'button'; btn.title = 'Toggle Phone-Camera Photorealism';
     Object.assign(btn.style, {
@@ -2356,7 +2516,7 @@
     };
     const prevCompile = mat.onBeforeCompile;
     const prevKey = typeof mat.customProgramCacheKey === 'function' ? mat.customProgramCacheKey() : '';
-    mat.customProgramCacheKey = function () { return (prevKey ? prevKey + '|' : '') + 'wxr_pro_matrix_v10'; };
+    mat.customProgramCacheKey = function () { return (prevKey ? prevKey + '|' : '') + 'wxr_pro_matrix_v11'; };
     mat.onBeforeCompile = function (shader, r) {
       if (prevCompile && prevCompile !== mat.onBeforeCompile) { try { prevCompile.call(mat, shader, r); } catch (_) {} }
       Object.assign(shader.uniforms, uniforms);
@@ -2660,7 +2820,7 @@
         constructDeck.uniforms.uKeyDir.value.copy(globalRealismUniforms.uKeyLightDir.value);
       }
       floorBouncePt.position.set(cx, 0.25, cz - 1.4);
-      if (currentEnv === 'matrix_black') floorBouncePt.intensity = 0.62 + Math.sin(now * 2.1) * 0.08;
+      if (currentEnv === 'matrix_black') floorBouncePt.intensity = 0.55 + Math.sin(now * 2.1) * 0.07;
     }
 
     updateMutualGIProbes(now);
@@ -2740,7 +2900,9 @@
     if (typeof unsubXRStart === 'function') unsubXRStart();
     if (typeof unsubXREnd === 'function') unsubXREnd();
     if (realismBtn && realismBtn.parentNode) realismBtn.parentNode.removeChild(realismBtn);
-    realismBtn = null;
+    if (envBtn && envBtn.parentNode) envBtn.parentNode.removeChild(envBtn);
+    if (envMenu && envMenu.parentNode) envMenu.parentNode.removeChild(envMenu);
+    realismBtn = null; envBtn = null; envMenu = null;
 
     if (renderer && origRendererState) {
       renderer.render = origRendererState.renderFn;
@@ -2774,9 +2936,8 @@
     if (sceneRT) { if (sceneRT.depthTexture) sceneRT.depthTexture.dispose(); sceneRT.dispose(); sceneRT = null; }
     if (xrEyeRT[0]) { if (xrEyeRT[0].depthTexture) xrEyeRT[0].depthTexture.dispose(); xrEyeRT[0].dispose(); xrEyeRT[0] = null; }
     if (xrEyeRT[1]) { if (xrEyeRT[1].depthTexture) xrEyeRT[1].depthTexture.dispose(); xrEyeRT[1].dispose(); xrEyeRT[1] = null; }
-    if (xrMats[0]) xrMats[0].dispose();
-    if (xrMats[1]) xrMats[1].dispose();
-    if (xrQuads[0] && xrQuads[0].geometry) xrQuads[0].geometry.dispose();
+    if (xrPostMat) xrPostMat.dispose();
+    if (postQuadXR && postQuadXR.geometry) postQuadXR.geometry.dispose();
     if (bloomRT_A) { bloomRT_A.dispose(); bloomRT_A = null; }
     if (bloomRT_B) { bloomRT_B.dispose(); bloomRT_B = null; }
     if (bloomExtractMat) bloomExtractMat.dispose();
