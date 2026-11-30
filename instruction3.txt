@@ -2050,4 +2050,4 @@
 
   APP.ui?.toast?.('Smartphone Realism Engine v8 loaded!', 3000);
 })();
-@endok
+@end
