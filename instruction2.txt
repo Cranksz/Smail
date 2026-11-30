@@ -1,2551 +1,1059 @@
 # ======================================================================
-# instruction2.txt — Chronos Reality Engine v2:
-#   Time Freeze / Rewind + Force Memory + Draggable Metaball Water
-#   Emitter + Interactive Splash Pool + Pyroclastic Smoke/Fire Trails +
-#   Fresnel Reflective Spreading Rain + 48-Cell Rigid-Body Voronoi + Cloth
+# instruction2.txt — 360° LDI Spatial Panorama & Depth Map Reconstructor
+# Integrates with NexusXR index.html + toolbar.txt (WebXR 6DoF + Desktop)
 # ======================================================================
 
-# ----------------------------------------------------------------------
-# 1. Chronos Time Engine, VR/Hand Controls & Live Cubemap Reflections
-# ----------------------------------------------------------------------
-@ability: chronos_reality_sim
+@ability: pano_6dof_studio
 @autorun
-@pin: Time Freeze
-@desc: Freeze/Unfreeze & Reverse time with Left Side Trigger / B button / Left-Hand Pinch + Volume-Knob wrist twist (or F / B keys).
-@match: freeze time | unfreeze | time freeze | reverse time | rewind | slow mo | play time | تجميد الوقت | ارجاع الوقت | استئناف الوقت
+@pin: 360° Spatial Pano
+@label: 360° Depth Panorama
+@desc: Reconstructs a 2-layer LDI 6DoF 360° environment from an uploaded panorama and depth map with sub-pixel edge matting and Pull-Push background inpainting.
+@match: panorama | depth map | 360 photo | spatial scene | 6dof | بانوراما | خريطة العمق
 @code:
 (function () {
   const APP = window.APP || (window.APP = {});
   const THREE = APP.THREE;
-  if (!THREE || !APP.scene) return;
+  if (!THREE || !APP.scene || !APP.renderer) return;
 
   if (typeof APP._inst2Cleanup === 'function') {
     try { APP._inst2Cleanup(); } catch (_) {}
   }
 
-  const chronos = {
-    frozen: false,
-    reversing: false,
-    timeScale: 1.0,
-    simTime: 0.0,
-    systems: new Set(),
-    pools: new Set(),
-    fluidTargets: new Set(),
-    prevHandPos: new Map(),
-    handVel: new Map(),
-    prevGrip: { left: false },
-    leftPinchWasDown: false,
-    leftPinchStartRoll: 0,
-    leftPinchTurnedKnob: false,
-    leftPinchDownTime: 0,
-    keysDown: new Set(),
-    hudEl: null,
-    lastCubeUpdate: 0
+  // --------------------------------------------------------------------
+  // 1. STATE & ROOT GROUP
+  // --------------------------------------------------------------------
+  const root = new THREE.Group();
+  root.name = 'NXR_PANO_LDI_WORLD';
+  root.visible = false;
+  APP.scene.add(root);
+
+  const state = {
+    panoImage: null,
+    depthImage: null,
+    hasScene: false,
+    visible: false,
+    quality: 'med',
+    depthIntensity: 1.0,
+    depthGamma: 1.0,
+    worldScale: 1.0,
+    useLdi: true,
+    usePixelCut: true,
+    smoothDepth: true,
+    crevicePop: true,
+    invertDepth: false,
+    showWireframe: false,
+    autoSway: false,
+    swayPhase: 0,
+    anchorPos: new THREE.Vector3(0, 1.55, 0)
   };
 
-  function getHandPoint(h) {
-    if (!h || !h.active) return null;
-    if (h.isHand && h.fingerTips?.index) return h.fingerTips.index;
-    if (h.pos) return h.pos;
-    if (h.rayOrigin && h.rayDir) return h.rayOrigin.clone().addScaledVector(h.rayDir, 0.55);
-    return null;
-  }
+  const QUALITY_PRESETS = {
+    low:  { segW: 160, segH: 80 },
+    med:  { segW: 256, segH: 128 },
+    high: { segW: 360, segH: 180 }
+  };
 
-  // Prevents passive desktop cursor from constantly pushing water/smoke/rain
-  function isHandInteracting(hk, h) {
-    if (!h || !h.active) return false;
-    if (hk !== 'dhand') return true;
-    const v = chronos.handVel.get('dhand');
-    const moving = !!(v && v.lengthSq() > 0.04);
-    return !!(h.trigger || h.pinching || h.gripping || moving);
-  }
+  // Offscreen canvases for POT textures, bilateral smoothing & LDI inpainting
+  const uploadCanvas = document.createElement('canvas');
+  const uploadCtx = uploadCanvas.getContext('2d');
+  const depthProcCanvas = document.createElement('canvas');
+  const depthProcCtx = depthProcCanvas.getContext('2d', { willReadFrequently: true });
+  const bgCanvas = document.createElement('canvas');
+  const bgCtx = bgCanvas.getContext('2d', { willReadFrequently: true });
 
-  function getWristRoll(quat) {
-    return new THREE.Euler().setFromQuaternion(quat, 'YXZ').z;
-  }
+  const makeBlankCanvasTex = () => {
+    const c = document.createElement('canvas');
+    c.width = 2; c.height = 2;
+    const tx = new THREE.CanvasTexture(c);
+    tx.wrapS = THREE.RepeatWrapping;
+    tx.wrapT = THREE.ClampToEdgeWrapping;
+    tx.flipY = false;
+    tx.colorSpace = THREE.NoColorSpace;
+    return tx;
+  };
 
-  function shortestAngleDiff(a, b) {
-    let d = a - b;
-    while (d > Math.PI) d -= Math.PI * 2;
-    while (d < -Math.PI) d += Math.PI * 2;
-    return d;
-  }
+  const panoTex = makeBlankCanvasTex();
+  const bgPanoTex = makeBlankCanvasTex();
+  const depthTex = makeBlankCanvasTex();
+  const maxAniso = Math.min(8, APP.renderer.capabilities?.getMaxAnisotropy?.() || 1);
 
-  function updateHandKinematics(dt) {
-    const safeDt = Math.max(0.004, Math.min(0.05, dt || 0.016));
-    for (const [k, h] of Object.entries(APP.hands || {})) {
-      const p = getHandPoint(h);
-      if (!p) {
-        chronos.prevHandPos.delete(k);
-        chronos.handVel.set(k, new THREE.Vector3());
-        continue;
-      }
-      const prev = chronos.prevHandPos.get(k);
-      if (prev) {
-        const v = chronos.handVel.get(k) || new THREE.Vector3();
-        v.subVectors(p, prev).divideScalar(safeDt);
-        if (v.lengthSq() > 144) v.setLength(12);
-        chronos.handVel.set(k, v);
-      } else {
-        chronos.handVel.set(k, new THREE.Vector3());
-      }
-      chronos.prevHandPos.set(k, p.clone());
+  // --------------------------------------------------------------------
+  // 2. SHADERS (Three.js WebXR Stereo Native + Sub-Pixel Edge Matting)
+  // --------------------------------------------------------------------
+  const LDI_VS = `
+    attribute float aDepth;
+    attribute float aEdgeFlag;
+
+    uniform float uNearRadius;
+    uniform float uFarRadius;
+    uniform float uDepthGamma;
+    uniform float uBgScale;
+    uniform float uWorldScale;
+
+    varying vec2 vUv;
+    varying float vDepth;
+    varying float vEdgeFlag;
+    varying float vDistFactor;
+
+    void main() {
+      float d = pow(clamp(aDepth, 0.0, 1.0), uDepthGamma);
+      float invFar = 1.0 / max(uFarRadius, 0.5);
+      float invNear = 1.0 / max(uNearRadius, 0.35);
+      float r = ((1.0 / mix(invFar, invNear, d)) * uBgScale) * uWorldScale;
+      if (uBgScale > 1.001) r += 0.15 * uWorldScale;
+
+      vec3 worldPos = position * r;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(worldPos, 1.0);
+      vUv = uv;
+      vDepth = aDepth;
+      vEdgeFlag = aEdgeFlag;
+      vDistFactor = clamp((r - 20.0 * uWorldScale) / (45.0 * uWorldScale), 0.0, 1.0);
     }
-  }
+  `;
 
-  function toggleFreeze(forceState) {
-    const next = typeof forceState === 'boolean' ? forceState : !chronos.frozen;
-    if (next === chronos.frozen) return;
-    chronos.frozen = next;
-    chronos.reversing = false;
-    chronos.timeScale = chronos.frozen ? 0.0 : 1.0;
+  const LDI_FS = `
+    uniform sampler2D uPanoTex;
+    uniform sampler2D uDepthTex;
+    uniform float uWireframeMode;
+    uniform float uUsePixelCut;
+    uniform float uCrevicePop;
+    uniform float uHazeStrength;
 
-    for (const sys of chronos.systems) {
-      if (typeof sys.onFreezeChange === 'function') {
-        try { sys.onFreezeChange(chronos.frozen); } catch (_) {}
+    varying vec2 vUv;
+    varying float vDepth;
+    varying float vEdgeFlag;
+    varying float vDistFactor;
+
+    void main() {
+      if (uWireframeMode > 0.5) {
+        gl_FragColor = vec4(0.0, 0.94, 0.70, 0.72);
+        return;
       }
+
+      vec4 col = texture2D(uPanoTex, vUv);
+      vec4 dSample = texture2D(uDepthTex, vUv);
+
+      if (uUsePixelCut > 0.5 && vEdgeFlag > 0.10) {
+        float dPix = dSample.r;
+        float alpha = smoothstep(vDepth - 0.068, vDepth - 0.015, dPix);
+        if (alpha < 0.04) discard;
+        col.a *= alpha;
+      }
+
+      if (uCrevicePop > 0.5) {
+        float relief = (dSample.g - 0.5) * 0.18;
+        col.rgb *= (1.0 + relief);
+      }
+
+      vec3 hazeCol = vec3(0.72, 0.84, 0.97);
+      col.rgb = mix(col.rgb, hazeCol, vDistFactor * uHazeStrength);
+      gl_FragColor = col;
     }
-    updateChronosHUD();
-    APP.ui?.toast?.(chronos.frozen ? 'TIME FROZEN — Grab, touch & shape forces!' : 'TIME RESUMED — Memorized forces unleashed!', 1800);
+  `;
+
+  const bgGeo = new THREE.BufferGeometry();
+  const fgGeo = new THREE.BufferGeometry();
+  const fgWireGeo = new THREE.BufferGeometry();
+
+  let fullTriIndices = null;
+  let apronTriIndices = null;
+
+  const bgMat = new THREE.ShaderMaterial({
+    vertexShader: LDI_VS,
+    fragmentShader: LDI_FS,
+    side: THREE.DoubleSide,
+    transparent: false,
+    depthWrite: true,
+    depthTest: true,
+    uniforms: {
+      uPanoTex: { value: bgPanoTex },
+      uDepthTex: { value: depthTex },
+      uNearRadius: { value: 1.45 },
+      uFarRadius: { value: 60.0 },
+      uDepthGamma: { value: 1.0 },
+      uBgScale: { value: 1.04 },
+      uWorldScale: { value: 1.0 },
+      uWireframeMode: { value: 0.0 },
+      uUsePixelCut: { value: 0.0 },
+      uCrevicePop: { value: 0.0 },
+      uHazeStrength: { value: 0.05 }
+    }
+  });
+
+  const fgMat = new THREE.ShaderMaterial({
+    vertexShader: LDI_VS,
+    fragmentShader: LDI_FS,
+    side: THREE.DoubleSide,
+    transparent: true,
+    depthWrite: true,
+    depthTest: true,
+    uniforms: {
+      uPanoTex: { value: panoTex },
+      uDepthTex: { value: depthTex },
+      uNearRadius: { value: 1.45 },
+      uFarRadius: { value: 60.0 },
+      uDepthGamma: { value: 1.0 },
+      uBgScale: { value: 1.0 },
+      uWorldScale: { value: 1.0 },
+      uWireframeMode: { value: 0.0 },
+      uUsePixelCut: { value: 1.0 },
+      uCrevicePop: { value: 1.0 },
+      uHazeStrength: { value: 0.05 }
+    }
+  });
+
+  const wireMat = new THREE.ShaderMaterial({
+    vertexShader: LDI_VS,
+    fragmentShader: LDI_FS,
+    transparent: true,
+    depthTest: true,
+    depthWrite: false,
+    uniforms: {
+      uPanoTex: { value: panoTex },
+      uDepthTex: { value: depthTex },
+      uNearRadius: { value: 1.45 },
+      uFarRadius: { value: 60.0 },
+      uDepthGamma: { value: 1.0 },
+      uBgScale: { value: 0.998 },
+      uWorldScale: { value: 1.0 },
+      uWireframeMode: { value: 1.0 },
+      uUsePixelCut: { value: 0.0 },
+      uCrevicePop: { value: 0.0 },
+      uHazeStrength: { value: 0.0 }
+    }
+  });
+
+  const bgMesh = new THREE.Mesh(bgGeo, bgMat);
+  bgMesh.frustumCulled = false;
+  bgMesh.renderOrder = -10;
+  bgMesh.userData.skipRealism = true;
+
+  const fgMesh = new THREE.Mesh(fgGeo, fgMat);
+  fgMesh.frustumCulled = false;
+  fgMesh.renderOrder = -9;
+  fgMesh.userData.skipRealism = true;
+
+  const wireMesh = new THREE.LineSegments(fgWireGeo, wireMat);
+  wireMesh.frustumCulled = false;
+  wireMesh.renderOrder = -8;
+  wireMesh.visible = false;
+  wireMesh.userData.skipRealism = true;
+
+  root.add(bgMesh, fgMesh, wireMesh);
+
+  // --------------------------------------------------------------------
+  // 3. IMAGE PROCESSING (POT Mipmaps, Bilateral Filter, Pull-Push LDI)
+  // --------------------------------------------------------------------
+  function uploadPanoramaTexture(img) {
+    const rawW = img.naturalWidth || img.width || 1024;
+    const maxCap = Math.min(4096, APP.renderer.capabilities?.maxTextureSize || 4096);
+    const targetW = (rawW >= 3000 && maxCap >= 4096) ? 4096 : (rawW >= 1400 ? 2048 : 1024);
+    const targetH = targetW / 2;
+
+    uploadCanvas.width = targetW;
+    uploadCanvas.height = targetH;
+    uploadCtx.imageSmoothingEnabled = true;
+    uploadCtx.drawImage(img, 0, 0, targetW, targetH);
+
+    panoTex.image = uploadCanvas;
+    panoTex.wrapS = THREE.RepeatWrapping;
+    panoTex.wrapT = THREE.ClampToEdgeWrapping;
+    panoTex.minFilter = THREE.LinearMipmapLinearFilter;
+    panoTex.magFilter = THREE.LinearFilter;
+    panoTex.generateMipmaps = true;
+    panoTex.flipY = false;
+    panoTex.anisotropy = maxAniso;
+    panoTex.colorSpace = THREE.NoColorSpace;
+    panoTex.needsUpdate = true;
   }
 
-  function setReversing(val) {
-    const next = !!val;
-    if (next === chronos.reversing) return;
-    chronos.reversing = next;
-    chronos.timeScale = next ? -1.0 : (chronos.frozen ? 0.0 : 1.0);
-    updateChronosHUD();
-  }
+  function bilateralSmooth2D(src, W, H, sigmaR, passes) {
+    let cur = new Float32Array(src);
+    const tmp = new Float32Array(W * H);
+    const inv2Sr2 = 1.0 / (2.0 * sigmaR * sigmaR);
+    const weights = [1.0, 0.72, 0.35];
 
-  function pollTimeInputs() {
-    const hands = APP.hands || {};
-    const left = hands.left;
-    const right = hands.right;
-
-    // 1. Left Controller Side Trigger (buttons[1]) -> Freeze / Unfreeze
-    if (left && left.active && !left.isHand && left.gamepad?.buttons) {
-      const b1 = left.gamepad.buttons[1];
-      const gripDown = !!(b1 && (b1.pressed || b1.value > 0.45));
-      if (gripDown && !chronos.prevGrip.left) {
-        toggleFreeze();
-        if (left.heldEntity && typeof APP.releaseEntity === 'function') {
-          try { APP.releaseEntity(left); } catch (_) {}
+    for (let p = 0; p < passes; p++) {
+      for (let y = 0; y < H; y++) {
+        const row = y * W;
+        for (let x = 0; x < W; x++) {
+          const c = cur[row + x];
+          let sum = c, wSum = 1.0;
+          for (let k = 1; k <= 2; k++) {
+            const xL = (x - k + W) % W, xR = (x + k) % W;
+            const vL = cur[row + xL], vR = cur[row + xR];
+            const dL = vL - c, dR = vR - c;
+            const wL = weights[k] * Math.exp(-(dL * dL) * inv2Sr2);
+            const wR = weights[k] * Math.exp(-(dR * dR) * inv2Sr2);
+            sum += vL * wL + vR * wR;
+            wSum += wL + wR;
+          }
+          tmp[row + x] = sum / wSum;
         }
       }
-      chronos.prevGrip.left = gripDown;
-    } else {
-      chronos.prevGrip.left = false;
-    }
-
-    // 2. B Button (buttons[5]) -> Hold to Reverse Time
-    let bBtnDown = false;
-    for (const h of [right, left]) {
-      if (h && h.active && h.gamepad?.buttons?.[5]) {
-        const b5 = h.gamepad.buttons[5];
-        if (b5.pressed || b5.value > 0.5) bBtnDown = true;
-      }
-    }
-
-    // 3. Hand Tracking: Left Pinch (Freeze) & Volume-Knob Wrist Roll (Reverse)
-    let handKnobReversing = false;
-    if (left && left.active && left.isHand) {
-      const pinchDist = (left.fingerTips?.index && left.fingerTips?.thumb)
-        ? left.fingerTips.index.distanceTo(left.fingerTips.thumb)
-        : 1.0;
-      const pinching = pinchDist < 0.028 || !!left.pinching;
-      const roll = getWristRoll(left.quat);
-
-      if (pinching && !chronos.leftPinchWasDown) {
-        chronos.leftPinchStartRoll = roll;
-        chronos.leftPinchTurnedKnob = false;
-        chronos.leftPinchDownTime = performance.now();
-      } else if (pinching && chronos.leftPinchWasDown) {
-        const deltaRoll = shortestAngleDiff(roll, chronos.leftPinchStartRoll);
-        if (deltaRoll < -0.32) {
-          chronos.leftPinchTurnedKnob = true;
-          handKnobReversing = true;
-        } else if (deltaRoll > 0.25 && chronos.leftPinchTurnedKnob) {
-          handKnobReversing = false;
-        } else if (chronos.leftPinchTurnedKnob && deltaRoll < -0.14) {
-          handKnobReversing = true;
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          const c = tmp[y * W + x];
+          let sum = c, wSum = 1.0;
+          for (let k = 1; k <= 2; k++) {
+            const yU = Math.max(0, y - k), yD = Math.min(H - 1, y + k);
+            const vU = tmp[yU * W + x], vD = tmp[yD * W + x];
+            const dU = vU - c, dD = vD - c;
+            const wU = weights[k] * Math.exp(-(dU * dU) * inv2Sr2);
+            const wD = weights[k] * Math.exp(-(dD * dD) * inv2Sr2);
+            sum += vU * wU + vD * wD;
+            wSum += wU + wD;
+          }
+          cur[y * W + x] = sum / wSum;
         }
-      } else if (!pinching && chronos.leftPinchWasDown) {
-        const heldMs = performance.now() - chronos.leftPinchDownTime;
-        if (!chronos.leftPinchTurnedKnob && heldMs < 550) toggleFreeze();
-        chronos.leftPinchTurnedKnob = false;
       }
-      chronos.leftPinchWasDown = pinching;
-    } else {
-      chronos.leftPinchWasDown = false;
-      chronos.leftPinchTurnedKnob = false;
     }
-
-    setReversing(bBtnDown || handKnobReversing || chronos.keysDown.has('b'));
+    return cur;
   }
 
-  function ensureChronosHUD() {
-    if (chronos.hudEl && document.body.contains(chronos.hudEl)) return;
-    const old = document.getElementById('nxr-chronos-hud');
-    if (old) old.remove();
+  function buildLdiBackgroundLayer(depthFloat, W, H) {
+    bgCanvas.width = W; bgCanvas.height = H;
+    bgCtx.drawImage(state.panoImage, 0, 0, W, H);
+    const imgData = bgCtx.getImageData(0, 0, W, H);
+    const px = imgData.data;
 
-    const el = document.createElement('div');
-    el.id = 'nxr-chronos-hud';
-    el.style.cssText = [
-      'position:fixed;right:14px;top:64px;z-index:25;padding:8px 11px;',
-      'background:rgba(8,14,26,0.84);backdrop-filter:blur(10px);',
-      'border:1px solid rgba(56,189,248,0.35);border-radius:12px;',
-      'color:#e2e8f0;font:600 11.5px system-ui,sans-serif;display:flex;',
-      'flex-direction:column;gap:6px;box-shadow:0 8px 24px rgba(0,0,0,0.45);'
-    ].join('');
-    ['pointerdown', 'mousedown', 'touchstart', 'click'].forEach((ev) => {
-      el.addEventListener(ev, (e) => e.stopPropagation());
+    const minH = new Float32Array(W * H);
+    const min2D = new Float32Array(W * H);
+    const rad = 5;
+    for (let y = 0; y < H; y++) {
+      const row = y * W;
+      for (let x = 0; x < W; x++) {
+        let m = depthFloat[row + x];
+        for (let dx = -rad; dx <= rad; dx++) {
+          const v = depthFloat[row + ((x + dx + W) % W)];
+          if (v < m) m = v;
+        }
+        minH[row + x] = m;
+      }
+    }
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        let m = minH[y * W + x];
+        for (let dy = -rad; dy <= rad; dy++) {
+          const yy = Math.max(0, Math.min(H - 1, y + dy));
+          const v = minH[yy * W + x];
+          if (v < m) m = v;
+        }
+        min2D[y * W + x] = m;
+      }
+    }
+
+    const levels = [];
+    let lw = W, lh = H;
+    const r0 = new Float32Array(W * H), g0 = new Float32Array(W * H), b0 = new Float32Array(W * H);
+    const d0 = new Float32Array(W * H), a0 = new Float32Array(W * H);
+    let gSumR = 0, gSumG = 0, gSumB = 0, gSumD = 0, gCnt = 0;
+
+    for (let i = 0; i < W * H; i++) {
+      const isOcc = (depthFloat[i] - min2D[i]) > 0.045;
+      if (!isOcc) {
+        const rv = px[i * 4], gv = px[i * 4 + 1], bv = px[i * 4 + 2], dv = depthFloat[i];
+        r0[i] = rv; g0[i] = gv; b0[i] = bv; d0[i] = dv; a0[i] = 1.0;
+        gSumR += rv; gSumG += gv; gSumB += bv; gSumD += dv; gCnt++;
+      } else a0[i] = 0.0;
+    }
+
+    const fbR = gCnt ? gSumR / gCnt : 120, fbG = gCnt ? gSumG / gCnt : 150;
+    const fbB = gCnt ? gSumB / gCnt : 190, fbD = gCnt ? gSumD / gCnt : 0.0;
+    levels.push({ w: lw, h: lh, r: r0, g: g0, b: b0, d: d0, a: a0 });
+
+    while (lw > 2 && lh > 2) {
+      const prev = levels[levels.length - 1];
+      const nw = lw >> 1, nh = lh >> 1;
+      const nr = new Float32Array(nw * nh), ng = new Float32Array(nw * nh), nb = new Float32Array(nw * nh);
+      const nd = new Float32Array(nw * nh), na = new Float32Array(nw * nh);
+      for (let y = 0; y < nh; y++) {
+        for (let x = 0; x < nw; x++) {
+          const x0 = x * 2, y0 = y * 2;
+          const ids = [y0 * lw + x0, y0 * lw + x0 + 1, (y0 + 1) * lw + x0, (y0 + 1) * lw + x0 + 1];
+          let sr = 0, sg = 0, sb = 0, sd = 0, sw = 0;
+          for (let k = 0; k < 4; k++) {
+            const id = ids[k], w = prev.a[id];
+            if (w > 0) { sr += prev.r[id] * w; sg += prev.g[id] * w; sb += prev.b[id] * w; sd += prev.d[id] * w; sw += w; }
+          }
+          const o = y * nw + x;
+          if (sw > 0) { nr[o] = sr / sw; ng[o] = sg / sw; nb[o] = sb / sw; nd[o] = sd / sw; na[o] = Math.min(1.0, sw * 0.25); }
+        }
+      }
+      levels.push({ w: nw, h: nh, r: nr, g: ng, b: nb, d: nd, a: na });
+      lw = nw; lh = nh;
+    }
+
+    const coarsest = levels[levels.length - 1];
+    for (let i = 0; i < coarsest.w * coarsest.h; i++) {
+      if (coarsest.a[i] <= 0.001) {
+        coarsest.r[i] = fbR; coarsest.g[i] = fbG; coarsest.b[i] = fbB; coarsest.d[i] = fbD; coarsest.a[i] = 1.0;
+      }
+    }
+
+    for (let li = levels.length - 2; li >= 0; li--) {
+      const fine = levels[li], coarse = levels[li + 1];
+      const fw = fine.w, fh = fine.h, cw = coarse.w, ch = coarse.h;
+      for (let y = 0; y < fh; y++) {
+        const cy = (y + 0.5) * 0.5 - 0.5;
+        const cy0 = Math.max(0, Math.floor(cy)), cy1 = Math.min(ch - 1, cy0 + 1);
+        const ty = Math.max(0, Math.min(1, cy - cy0));
+        for (let x = 0; x < fw; x++) {
+          const idx = y * fw + x, fa = fine.a[idx];
+          if (fa >= 0.999) continue;
+          const cx = (x + 0.5) * 0.5 - 0.5;
+          const cx0 = ((Math.floor(cx) % cw) + cw) % cw, cx1 = (cx0 + 1) % cw;
+          const tx = cx - Math.floor(cx);
+          const i00 = cy0 * cw + cx0, i10 = cy0 * cw + cx1, i01 = cy1 * cw + cx0, i11 = cy1 * cw + cx1;
+          const bilerp = (arr) => (arr[i00] * (1 - tx) + arr[i10] * tx) * (1 - ty) + (arr[i01] * (1 - tx) + arr[i11] * tx) * ty;
+          const invA = 1.0 - fa;
+          fine.r[idx] = fine.r[idx] * fa + bilerp(coarse.r) * invA;
+          fine.g[idx] = fine.g[idx] * fa + bilerp(coarse.g) * invA;
+          fine.b[idx] = fine.b[idx] * fa + bilerp(coarse.b) * invA;
+          fine.d[idx] = fine.d[idx] * fa + bilerp(coarse.d) * invA;
+          fine.a[idx] = 1.0;
+        }
+      }
+    }
+
+    const maskValid = new Uint8Array(W * H);
+    for (let i = 0; i < W * H; i++) maskValid[i] = (depthFloat[i] - min2D[i]) <= 0.045 ? 1 : 0;
+    for (let pass = 0; pass < 2; pass++) {
+      for (let y = 0; y < H; y++) {
+        const yU = Math.max(0, y - 1), yD = Math.min(H - 1, y + 1);
+        for (let x = 0; x < W; x++) {
+          const idx = y * W + x;
+          if (maskValid[idx]) continue;
+          const xL = (x - 1 + W) % W, xR = (x + 1) % W;
+          const n0 = y * W + xL, n1 = y * W + xR, n2 = yU * W + x, n3 = yD * W + x;
+          r0[idx] = 0.25 * (r0[n0] + r0[n1] + r0[n2] + r0[n3]);
+          g0[idx] = 0.25 * (g0[n0] + g0[n1] + g0[n2] + g0[n3]);
+          b0[idx] = 0.25 * (b0[n0] + b0[n1] + b0[n2] + b0[n3]);
+          d0[idx] = 0.25 * (d0[n0] + d0[n1] + d0[n2] + d0[n3]);
+        }
+      }
+    }
+
+    for (let i = 0; i < W * H; i++) {
+      px[i * 4]     = Math.max(0, Math.min(255, Math.round(r0[i])));
+      px[i * 4 + 1] = Math.max(0, Math.min(255, Math.round(g0[i])));
+      px[i * 4 + 2] = Math.max(0, Math.min(255, Math.round(b0[i])));
+      px[i * 4 + 3] = 255;
+    }
+    bgCtx.putImageData(imgData, 0, 0);
+
+    bgPanoTex.image = bgCanvas;
+    bgPanoTex.wrapS = THREE.RepeatWrapping;
+    bgPanoTex.wrapT = THREE.ClampToEdgeWrapping;
+    bgPanoTex.minFilter = THREE.LinearMipmapLinearFilter;
+    bgPanoTex.magFilter = THREE.LinearFilter;
+    bgPanoTex.generateMipmaps = true;
+    bgPanoTex.flipY = false;
+    bgPanoTex.anisotropy = maxAniso;
+    bgPanoTex.colorSpace = THREE.NoColorSpace;
+    bgPanoTex.needsUpdate = true;
+
+    const bw = 128, bh = 64, bCols = bw + 1, bRows = bh + 1, bVerts = bCols * bRows;
+    const bPos = new Float32Array(bVerts * 3);
+    const bUv = new Float32Array(bVerts * 2);
+    const bDep = new Float32Array(bVerts);
+    const bEdg = new Float32Array(bVerts);
+
+    let vp = 0, up = 0, dp = 0;
+    for (let iy = 0; iy < bRows; iy++) {
+      const v = iy / bh, theta = (0.5 - v) * Math.PI;
+      const ct = Math.cos(theta), st = Math.sin(theta);
+      const sy = Math.min(H - 1, Math.floor(v * (H - 1)));
+      for (let ix = 0; ix < bCols; ix++) {
+        const u = ix / bw, phi = (u - 0.5) * Math.PI * 2.0;
+        const sx = Math.floor(((ix % bw) / bw) * W);
+        bPos[vp++] = ct * Math.sin(phi);
+        bPos[vp++] = st;
+        bPos[vp++] = -ct * Math.cos(phi);
+        bUv[up++] = u; bUv[up++] = v;
+        bDep[dp++] = d0[sy * W + sx];
+      }
+    }
+    const bIdx = new Uint16Array(bw * bh * 6);
+    let bt = 0;
+    for (let iy = 0; iy < bh; iy++) {
+      for (let ix = 0; ix < bw; ix++) {
+        const a = iy * bCols + ix, b = a + 1, c = a + bCols, d = c + 1;
+        bIdx[bt++] = a; bIdx[bt++] = c; bIdx[bt++] = b;
+        bIdx[bt++] = b; bIdx[bt++] = c; bIdx[bt++] = d;
+      }
+    }
+    bgGeo.setAttribute('position', new THREE.BufferAttribute(bPos, 3));
+    bgGeo.setAttribute('uv', new THREE.BufferAttribute(bUv, 2));
+    bgGeo.setAttribute('aDepth', new THREE.BufferAttribute(bDep, 1));
+    bgGeo.setAttribute('aEdgeFlag', new THREE.BufferAttribute(bEdg, 1));
+    bgGeo.setIndex(new THREE.BufferAttribute(bIdx, 1));
+  }
+
+  function reconstructMesh() {
+    if (!state.panoImage) return;
+
+    const dW = 512, dH = 256;
+    depthProcCanvas.width = dW; depthProcCanvas.height = dH;
+    depthProcCtx.imageSmoothingEnabled = true;
+
+    const rawDepth = new Float32Array(dW * dH);
+    if (state.depthImage) {
+      depthProcCtx.drawImage(state.depthImage, 0, 0, dW, dH);
+      const dd = depthProcCtx.getImageData(0, 0, dW, dH).data;
+      for (let i = 0; i < dW * dH; i++) {
+        let lum = (0.299 * dd[i * 4] + 0.587 * dd[i * 4 + 1] + 0.114 * dd[i * 4 + 2]) / 255.0;
+        if (state.invertDepth) lum = 1.0 - lum;
+        if (lum < 0.025) lum = 0.0;
+        rawDepth[i] = lum;
+      }
+    } else {
+      rawDepth.fill(0.25);
+    }
+
+    const cleanDepth = state.smoothDepth ? bilateralSmooth2D(rawDepth, dW, dH, 0.042, 2) : rawDepth;
+
+    const depthTexData = depthProcCtx.createImageData(dW, dH);
+    const dt = depthTexData.data;
+    for (let y = 0; y < dH; y++) {
+      const yU = Math.max(0, y - 3), yD = Math.min(dH - 1, y + 3);
+      for (let x = 0; x < dW; x++) {
+        const i = y * dW + x;
+        const xL = (x - 3 + dW) % dW, xR = (x + 3) % dW;
+        const d = cleanDepth[i];
+        const avgNb = 0.25 * (cleanDepth[y * dW + xL] + cleanDepth[y * dW + xR] + cleanDepth[yU * dW + x] + cleanDepth[yD * dW + x]);
+        const crevice = Math.max(0, Math.min(1, 0.5 + (d - avgNb) * 3.0));
+        dt[i * 4] = Math.round(d * 255);
+        dt[i * 4 + 1] = Math.round(crevice * 255);
+        dt[i * 4 + 2] = 0;
+        dt[i * 4 + 3] = 255;
+      }
+    }
+    depthProcCtx.putImageData(depthTexData, 0, 0);
+    depthTex.image = depthProcCanvas;
+    depthTex.wrapS = THREE.RepeatWrapping;
+    depthTex.wrapT = THREE.ClampToEdgeWrapping;
+    depthTex.minFilter = THREE.LinearFilter;
+    depthTex.magFilter = THREE.LinearFilter;
+    depthTex.flipY = false;
+    depthTex.colorSpace = THREE.NoColorSpace;
+    depthTex.needsUpdate = true;
+
+    buildLdiBackgroundLayer(cleanDepth, dW, dH);
+
+    const preset = QUALITY_PRESETS[state.quality] || QUALITY_PRESETS.med;
+    const segW = preset.segW, segH = preset.segH;
+    const cols = segW + 1, rows = segH + 1, vertCount = cols * rows;
+
+    const vCoords = new Float32Array(rows), thetas = new Float32Array(rows);
+    for (let iy = 0; iy < rows; iy++) {
+      const t = (iy / segH) * 2.0 - 1.0;
+      const theta = -Math.PI * 0.5 * (0.65 * t + 0.35 * t * t * t);
+      thetas[iy] = theta;
+      vCoords[iy] = Math.max(0.0, Math.min(1.0, 0.5 - theta / Math.PI));
+    }
+
+    const depthGrid = new Float32Array(vertCount);
+    for (let iy = 0; iy < rows; iy++) {
+      const fy = vCoords[iy] * (dH - 1);
+      const y0 = Math.floor(fy), y1 = Math.min(dH - 1, y0 + 1), ty = fy - y0;
+      for (let ix = 0; ix < cols; ix++) {
+        const fx = ((ix % segW) / segW) * dW;
+        const x0 = Math.floor(fx) % dW, x1 = (x0 + 1) % dW, tx = fx - Math.floor(fx);
+        const v00 = cleanDepth[y0 * dW + x0], v10 = cleanDepth[y0 * dW + x1];
+        const v01 = cleanDepth[y1 * dW + x0], v11 = cleanDepth[y1 * dW + x1];
+        depthGrid[iy * cols + ix] = (v00 * (1 - tx) + v10 * tx) * (1 - ty) + (v01 * (1 - tx) + v11 * tx) * ty;
+      }
+    }
+
+    for (let iy = 0; iy < rows; iy++) {
+      const dAvg = 0.5 * (depthGrid[iy * cols] + depthGrid[iy * cols + segW - 1]);
+      depthGrid[iy * cols] = dAvg; depthGrid[iy * cols + segW] = dAvg;
+    }
+    let topSum = 0, botSum = 0;
+    for (let ix = 0; ix < segW; ix++) { topSum += depthGrid[ix]; botSum += depthGrid[segH * cols + ix]; }
+    for (let ix = 0; ix < cols; ix++) { depthGrid[ix] = topSum / segW; depthGrid[segH * cols + ix] = botSum / segW; }
+
+    const edgeFlag = new Float32Array(vertCount);
+    for (let iy = 0; iy < rows; iy++) {
+      const yU = Math.max(0, iy - 1), yD = Math.min(rows - 1, iy + 1);
+      for (let ix = 0; ix < cols; ix++) {
+        const xL = (ix - 1 + segW) % segW, xR = (ix + 1) % segW;
+        const d = depthGrid[iy * cols + ix];
+        const maxDiff = Math.max(
+          Math.abs(d - depthGrid[iy * cols + xL]),
+          Math.abs(d - depthGrid[iy * cols + xR]),
+          Math.abs(d - depthGrid[yU * cols + ix]),
+          Math.abs(d - depthGrid[yD * cols + ix])
+        );
+        edgeFlag[iy * cols + ix] = maxDiff > 0.045 ? 1.0 : 0.0;
+      }
+    }
+
+    const fPos = new Float32Array(vertCount * 3);
+    const fUv = new Float32Array(vertCount * 2);
+    let vp = 0, up = 0;
+    for (let iy = 0; iy < rows; iy++) {
+      const v = vCoords[iy], theta = thetas[iy];
+      const ct = Math.cos(theta), st = Math.sin(theta);
+      for (let ix = 0; ix < cols; ix++) {
+        const u = ix / segW, phi = (u - 0.5) * Math.PI * 2.0;
+        fPos[vp++] = ct * Math.sin(phi);
+        fPos[vp++] = st;
+        fPos[vp++] = -ct * Math.cos(phi);
+        fUv[up++] = u; fUv[up++] = v;
+      }
+    }
+
+    const fullTris = new Uint16Array(segW * segH * 6);
+    const apronTris = new Uint16Array(segW * segH * 6);
+    const wireIdx = new Uint16Array(segW * segH * 4);
+    let fPtr = 0, aPtr = 0, wPtr = 0;
+    const pushTri = (arr, p, i0, i1, i2) => { arr[p] = i0; arr[p + 1] = i1; arr[p + 2] = i2; return p + 3; };
+
+    for (let iy = 0; iy < segH; iy++) {
+      for (let ix = 0; ix < segW; ix++) {
+        const a = iy * cols + ix, b = a + 1, c = a + cols, d = c + 1;
+        const da = depthGrid[a], db = depthGrid[b], dc = depthGrid[c], dd = depthGrid[d];
+        fPtr = pushTri(fullTris, fPtr, a, c, b);
+        fPtr = pushTri(fullTris, fPtr, b, c, d);
+        if (Math.max(da, dc, db) - Math.min(da, dc, db) <= 0.20) aPtr = pushTri(apronTris, aPtr, a, c, b);
+        if (Math.max(db, dc, dd) - Math.min(db, dc, dd) <= 0.20) aPtr = pushTri(apronTris, aPtr, b, c, d);
+        wireIdx[wPtr++] = a; wireIdx[wPtr++] = b;
+        wireIdx[wPtr++] = a; wireIdx[wPtr++] = c;
+      }
+    }
+
+    const posAttr = new THREE.BufferAttribute(fPos, 3);
+    const uvAttr = new THREE.BufferAttribute(fUv, 2);
+    const depAttr = new THREE.BufferAttribute(depthGrid, 1);
+    const edgAttr = new THREE.BufferAttribute(edgeFlag, 1);
+
+    fgGeo.setAttribute('position', posAttr);
+    fgGeo.setAttribute('uv', uvAttr);
+    fgGeo.setAttribute('aDepth', depAttr);
+    fgGeo.setAttribute('aEdgeFlag', edgAttr);
+
+    fgWireGeo.setAttribute('position', posAttr);
+    fgWireGeo.setAttribute('uv', uvAttr);
+    fgWireGeo.setAttribute('aDepth', depAttr);
+    fgWireGeo.setAttribute('aEdgeFlag', edgAttr);
+    fgWireGeo.setIndex(new THREE.BufferAttribute(wireIdx, 1));
+
+    fullTriIndices = new THREE.BufferAttribute(fullTris, 1);
+    apronTriIndices = new THREE.BufferAttribute(apronTris.subarray(0, aPtr), 1);
+
+    state.hasScene = true;
+    state.visible = true;
+    root.visible = true;
+    syncShaderUniforms();
+    recenterToUser();
+    updateMiniPill();
+  }
+
+  function syncShaderUniforms() {
+    const k = state.depthIntensity;
+    const baseR = 8.0;
+    const nearR = baseR / (1.0 + 4.5 * k);
+    const farR = baseR + 52.0 * Math.min(k, 1.5);
+    const haze = k > 0.1 ? 0.05 : 0.0;
+
+    for (const m of [bgMat, fgMat, wireMat]) {
+      m.uniforms.uNearRadius.value = nearR;
+      m.uniforms.uFarRadius.value = farR;
+      m.uniforms.uDepthGamma.value = state.depthGamma;
+      m.uniforms.uWorldScale.value = state.worldScale;
+      if (m !== wireMat) m.uniforms.uHazeStrength.value = haze;
+    }
+
+    bgMesh.visible = state.visible && state.hasScene && state.useLdi && !state.showWireframe;
+    fgMesh.visible = state.visible && state.hasScene;
+    wireMesh.visible = state.visible && state.hasScene && state.showWireframe;
+
+    fgMat.uniforms.uUsePixelCut.value = (state.useLdi && state.usePixelCut) ? 1.0 : 0.0;
+    fgMat.uniforms.uCrevicePop.value = state.crevicePop ? 1.0 : 0.0;
+    if (apronTriIndices && fullTriIndices) {
+      fgGeo.setIndex(state.useLdi ? apronTriIndices : fullTriIndices);
+    }
+  }
+
+  function recenterToUser() {
+    APP.updateHeadPose?.();
+    const hp = APP.headPos || new THREE.Vector3(0, 1.55, 0);
+    const hf = APP.headFwd || new THREE.Vector3(0, 0, -1);
+    state.anchorPos.copy(hp);
+    root.position.copy(hp);
+    const yaw = Math.atan2(-hf.x, -hf.z);
+    root.rotation.set(0, yaw, 0);
+  }
+
+  // --------------------------------------------------------------------
+  // 4. PROCEDURAL 360 TEST SCENE GENERATOR
+  // --------------------------------------------------------------------
+  function loadProceduralDemo() {
+    const W = 1024, H = 512;
+    const pCanvas = document.createElement('canvas'); pCanvas.width = W; pCanvas.height = H;
+    const pCtx = pCanvas.getContext('2d');
+    const dCanvas = document.createElement('canvas'); dCanvas.width = W; dCanvas.height = H;
+    const dCtx = dCanvas.getContext('2d');
+    const pData = pCtx.createImageData(W, H), dData = dCtx.createImageData(W, H);
+    const pd = pData.data, dd = dData.data;
+
+    const pillars = Array.from({ length: 8 }, (_, i) => ({ ang: (i / 8) * Math.PI * 2, dist: 4.0, r: 0.42, h: 3.4 }));
+    const totems = [
+      { ang: 0.0, dist: 2.3, y: 0.1, r: 0.28 }, { ang: 1.4, dist: 2.6, y: -0.2, r: 0.30 },
+      { ang: -1.6, dist: 2.5, y: 0.3, r: 0.26 }, { ang: 3.1, dist: 2.8, y: 0.0, r: 0.32 }
+    ];
+    const camH = 1.6, rNear = 1.45;
+
+    for (let y = 0; y < H; y++) {
+      const theta = (0.5 - y / (H - 1)) * Math.PI;
+      const cosT = Math.cos(theta), sinT = Math.sin(theta);
+      for (let x = 0; x < W; x++) {
+        const phi = (x / W - 0.5) * Math.PI * 2;
+        const dx = cosT * Math.sin(phi), dy = sinT, dz = -cosT * Math.cos(phi);
+        let hitDist = 60.0, r = 0, g = 0, b = 0;
+
+        const mtnH = 0.06 + 0.05 * Math.sin(phi * 3.0) + 0.03 * Math.cos(phi * 7.0 + 1.0);
+        if (dy >= 0) {
+          if (dy < mtnH) { hitDist = 42.0; r = 70; g = 88; b = 120; }
+          else {
+            hitDist = 60.0;
+            const skyT = Math.min(1, dy * 1.4);
+            r = Math.floor(110 - skyT * 85); g = Math.floor(185 - skyT * 85); b = Math.floor(245 - skyT * 30);
+            const sun = Math.pow(Math.max(0, dx * 0.4 + dy * 0.65 - dz * 0.64), 28) * 255;
+            r = Math.min(255, r + sun); g = Math.min(255, g + sun * 0.9); b = Math.min(255, b + sun * 0.6);
+          }
+        } else {
+          const tGround = -camH / dy;
+          hitDist = Math.min(55.0, tGround);
+          const checker = ((Math.floor(dx * tGround) + Math.floor(dz * tGround)) & 1) === 0;
+          const fade = Math.exp(-tGround * 0.045);
+          const baseC = checker ? 205 : 145;
+          r = Math.floor(baseC * fade + 115 * (1 - fade));
+          g = Math.floor((baseC - 12) * fade + 125 * (1 - fade));
+          b = Math.floor((baseC - 28) * fade + 145 * (1 - fade));
+        }
+
+        const horizLen = Math.hypot(dx, dz) + 1e-6;
+        for (const p of pillars) {
+          const px = Math.sin(p.ang) * p.dist, pz = -Math.cos(p.ang) * p.dist;
+          const hx = dx / horizLen, hz = dz / horizLen;
+          const proj = px * hx + pz * hz;
+          if (proj > 0) {
+            const perp2 = px * px + pz * pz - proj * proj;
+            if (perp2 < p.r * p.r) {
+              const tH = proj - Math.sqrt(p.r * p.r - perp2), t3d = tH / horizLen, hitY = dy * t3d;
+              if (hitY >= -camH && hitY <= p.h - camH && t3d < hitDist) {
+                hitDist = t3d;
+                const shade = 0.65 + 0.35 * ((proj - tH) / p.r);
+                r = Math.floor(225 * shade); g = Math.floor(205 * shade); b = Math.floor(175 * shade);
+              }
+            }
+          }
+        }
+        for (let i = 0; i < totems.length; i++) {
+          const s = totems[i];
+          const sx = Math.sin(s.ang) * s.dist, sz = -Math.cos(s.ang) * s.dist, sy = s.y;
+          const proj = sx * dx + sy * dy + sz * dz;
+          if (proj > 0) {
+            const d2 = sx * sx + sy * sy + sz * sz - proj * proj;
+            if (d2 < s.r * s.r) {
+              const tHit = proj - Math.sqrt(s.r * s.r - d2);
+              if (tHit < hitDist) {
+                hitDist = tHit;
+                const nx = (dx * tHit - sx) / s.r, ny = (dy * tHit - sy) / s.r, nz = (dz * tHit - sz) / s.r;
+                const lit = Math.max(0.25, nx * 0.4 + ny * 0.7 - nz * 0.5);
+                r = Math.floor((i % 2 === 0 ? 56 : 244) * lit);
+                g = Math.floor((i % 2 === 0 ? 189 : 114) * lit);
+                b = Math.floor((i % 2 === 0 ? 248 : 182) * lit);
+              }
+            }
+          }
+        }
+        const idx = (y * W + x) * 4;
+        pd[idx] = r; pd[idx + 1] = g; pd[idx + 2] = b; pd[idx + 3] = 255;
+        const disp = Math.max(0, Math.min(1, ((1.0 / hitDist) - 1 / 60) / (1 / rNear - 1 / 60)));
+        const dv = Math.round(disp * 255);
+        dd[idx] = dv; dd[idx + 1] = dv; dd[idx + 2] = dv; dd[idx + 3] = 255;
+      }
+    }
+    pCtx.putImageData(pData, 0, 0); dCtx.putImageData(dData, 0, 0);
+    state.panoImage = pCanvas; state.depthImage = dCanvas;
+    updateUploadCardPreviews('Procedural 360° Courtyard (1024×512)', 'Analytical Depth Map (1024×512)', pCanvas, dCanvas);
+    uploadPanoramaTexture(pCanvas);
+    reconstructMesh();
+    closeModal();
+    APP.ui?.toast?.('Procedural 360° LDI Spatial Scene loaded! Walk or enter VR to see parallax.', 3200);
+  }
+
+  // --------------------------------------------------------------------
+  // 5. GLASSMORPHIC NEXUSXR MODAL & FLOATING QUICK BAR
+  // --------------------------------------------------------------------
+  const modal = document.createElement('div');
+  modal.id = 'nxr-pano-modal';
+  modal.className = 'modal-backdrop';
+  modal.style.zIndex = '32';
+  modal.innerHTML = [
+    '<div class="modal-card glass" style="max-width:520px;">',
+    '  <div class="modal-header">',
+    '    <h3>🌐 360° LDI Spatial Panorama Studio</h3>',
+    '    <button class="btn" id="nxr-pano-close">Close</button>',
+    '  </div>',
+    '  <div style="font-size:12px;color:#94a3b8;line-height:1.4;">Upload an equirectangular 360° panorama and its matching depth map (Bright = Near). Reconstructs a 2-layer LDI 6DoF mesh inside NexusXR for desktop, mobile, and Quest WebXR VR/AR.</div>',
+    '  <div style="display:grid;grid-template-columns:1fr;gap:8px;">',
+    '    <label id="nxr-pano-box" style="display:flex;align-items:center;gap:10px;padding:10px;border-radius:12px;border:1.5px dashed rgba(0,240,180,0.35);background:rgba(255,255,255,0.04);cursor:pointer;">',
+    '      <input id="nxr-pano-file" type="file" accept="image/jpeg,image/png,image/*" style="display:none;" />',
+    '      <div id="nxr-pano-thumb" style="width:64px;height:36px;border-radius:7px;background:rgba(0,0,0,0.4);display:flex;align-items:center;justify-content:center;overflow:hidden;flex-shrink:0;">🌐</div>',
+    '      <div style="min-width:0;flex:1;"><div style="font-size:13px;font-weight:700;">1. 360° Panorama (JPG / PNG)</div><div id="nxr-pano-info" style="font-size:11px;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Tap to select equirectangular image</div></div>',
+    '    </label>',
+    '    <label id="nxr-depth-box" style="display:flex;align-items:center;gap:10px;padding:10px;border-radius:12px;border:1.5px dashed rgba(56,189,248,0.35);background:rgba(255,255,255,0.04);cursor:pointer;">',
+    '      <input id="nxr-depth-file" type="file" accept="image/jpeg,image/png,image/*" style="display:none;" />',
+    '      <div id="nxr-depth-thumb" style="width:64px;height:36px;border-radius:7px;background:rgba(0,0,0,0.4);display:flex;align-items:center;justify-content:center;overflow:hidden;flex-shrink:0;">🗺️</div>',
+    '      <div style="min-width:0;flex:1;"><div style="font-size:13px;font-weight:700;">2. Depth Map (JPG / PNG)</div><div id="nxr-depth-info" style="font-size:11px;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Tap to select depth map (Bright = Near)</div></div>',
+    '    </label>',
+    '  </div>',
+    '  <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">',
+    '    <div><div style="display:flex;justify-content:space-between;font-size:11px;color:#94a3b8;"><span>Depth Intensity</span><strong id="nxr-p-depth-val" style="color:#e2e8f0;">1.00×</strong></div><input id="nxr-p-depth" type="range" min="0" max="2.5" step="0.05" value="1.0" style="width:100%;"></div>',
+    '    <div><div style="display:flex;justify-content:space-between;font-size:11px;color:#94a3b8;"><span>Floor Curve</span><strong id="nxr-p-gamma-val" style="color:#e2e8f0;">1.00</strong></div><input id="nxr-p-gamma" type="range" min="0.5" max="2.0" step="0.05" value="1.0" style="width:100%;"></div>',
+    '    <div><div style="display:flex;justify-content:space-between;font-size:11px;color:#94a3b8;"><span>World Scale</span><strong id="nxr-p-scale-val" style="color:#e2e8f0;">1.00×</strong></div><input id="nxr-p-scale" type="range" min="0.5" max="2.5" step="0.05" value="1.0" style="width:100%;"></div>',
+    '    <div style="display:flex;align-items:center;justify-content:space-between;font-size:12px;"><span>Density:</span><select id="nxr-p-qual" style="padding:4px 8px;font-size:12px;"><option value="low">Fast (160×80)</option><option value="med" selected>Balanced (256×128)</option><option value="high">Ultra (360×180)</option></select></div>',
+    '  </div>',
+    '  <div style="display:flex;flex-wrap:wrap;gap:6px;">',
+    '    <button class="btn active" id="nxr-p-ldi">2-Layer LDI</button>',
+    '    <button class="btn active" id="nxr-p-cut">Pixel Edge Cut</button>',
+    '    <button class="btn active" id="nxr-p-smooth">Bilateral Smooth</button>',
+    '    <button class="btn active" id="nxr-p-crevice">Crevice Pop</button>',
+    '    <button class="btn" id="nxr-p-invert">Invert Depth</button>',
+    '    <button class="btn" id="nxr-p-wire">Wireframe</button>',
+    '    <button class="btn" id="nxr-p-sway">Auto Sway</button>',
+    '  </div>',
+    '  <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:4px;">',
+    '    <button class="btn active" id="nxr-p-build" style="flex:1;justify-content:center;" disabled>Build & Enter Scene</button>',
+    '    <button class="btn" id="nxr-p-demo">Load 360° Demo</button>',
+    '    <button class="btn" id="nxr-p-recenter">⌖ Recenter</button>',
+    '    <button class="btn danger" id="nxr-p-clear">Remove 360°</button>',
+    '  </div>',
+    '</div>'
+  ].join('');
+  document.body.appendChild(modal);
+
+  // Floating quick bar when panorama is active
+  const miniBar = document.createElement('div');
+  miniBar.className = 'glass hidden';
+  miniBar.style.cssText = 'position:fixed;top:64px;right:12px;z-index:15;padding:6px 8px;display:flex;gap:6px;align-items:center;pointer-events:auto;';
+  miniBar.innerHTML = [
+    '<button class="btn active" id="nxr-m-open">🌐 360°</button>',
+    '<button class="btn" id="nxr-m-recenter">⌖</button>',
+    '<button class="btn" id="nxr-m-sway">Sway</button>',
+    '<button class="btn danger" id="nxr-m-hide">✕</button>'
+  ].join('');
+  document.body.appendChild(miniBar);
+
+  function updateMiniPill() {
+    miniBar.classList.toggle('hidden', !(state.hasScene && state.visible));
+    miniBar.querySelector('#nxr-m-sway').classList.toggle('active', state.autoSway);
+  }
+
+  function openModal() { modal.classList.add('open'); }
+  function closeModal() { modal.classList.remove('open'); }
+
+  modal.addEventListener('click', (e) => { if (e.target === modal) closeModal(); });
+  modal.querySelector('#nxr-pano-close').onclick = closeModal;
+
+  function updateUploadCardPreviews(pText, dText, pImg, dImg) {
+    if (pText) modal.querySelector('#nxr-pano-info').textContent = pText;
+    if (dText) modal.querySelector('#nxr-depth-info').textContent = dText;
+    if (pImg) {
+      const tc = document.createElement('canvas'); tc.width = 128; tc.height = 72;
+      tc.getContext('2d').drawImage(pImg, 0, 0, 128, 72);
+      modal.querySelector('#nxr-pano-thumb').innerHTML = `<img src="${tc.toDataURL('image/jpeg', 0.7)}" style="width:100%;height:100%;object-fit:cover;">`;
+    }
+    if (dImg) {
+      const tc = document.createElement('canvas'); tc.width = 128; tc.height = 72;
+      tc.getContext('2d').drawImage(dImg, 0, 0, 128, 72);
+      modal.querySelector('#nxr-depth-thumb').innerHTML = `<img src="${tc.toDataURL('image/jpeg', 0.7)}" style="width:100%;height:100%;object-fit:cover;">`;
+    }
+    modal.querySelector('#nxr-p-build').disabled = !(state.panoImage && state.depthImage);
+  }
+
+  function loadImg(file, cb) {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => { cb(img); URL.revokeObjectURL(url); };
+    img.onerror = () => { URL.revokeObjectURL(url); APP.ui?.toast?.('Failed to decode image.'); };
+    img.src = url;
+  }
+
+  modal.querySelector('#nxr-pano-file').addEventListener('change', (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    loadImg(f, (img) => {
+      state.panoImage = img;
+      updateUploadCardPreviews(`${f.name} (${img.naturalWidth}×${img.naturalHeight})`, null, img, null);
+      uploadPanoramaTexture(img);
+      reconstructMesh();
     });
-    el.innerHTML = [
-      '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">',
-      '  <span style="color:#38bdf8;letter-spacing:.4px;">CHRONOS</span>',
-      '  <span id="chr-badge" style="padding:2px 7px;border-radius:999px;background:#0f766e;color:#fff;font-size:10px;">LIVE</span>',
-      '</div>',
-      '<div style="display:flex;gap:5px;">',
-      '  <button id="chr-freeze-btn" class="btn" style="padding:4px 9px;font-size:11px;">Freeze (F)</button>',
-      '  <button id="chr-rev-btn" class="btn" style="padding:4px 9px;font-size:11px;">Hold Rev (B)</button>',
-      '</div>',
-      '<div style="font-size:10px;color:#94a3b8;line-height:1.3;">',
-      '  VR: L-Grip/Pinch = Freeze<br>B-Btn / L-Wrist Twist = Rewind',
-      '</div>'
-    ].join('');
-    document.body.appendChild(el);
-    chronos.hudEl = el;
+  });
 
-    el.querySelector('#chr-freeze-btn').onclick = () => toggleFreeze();
-    const revBtn = el.querySelector('#chr-rev-btn');
-    revBtn.addEventListener('pointerdown', () => chronos.keysDown.add('b'));
-    revBtn.addEventListener('pointerup', () => chronos.keysDown.delete('b'));
-    revBtn.addEventListener('pointerleave', () => chronos.keysDown.delete('b'));
-  }
+  modal.querySelector('#nxr-depth-file').addEventListener('change', (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    loadImg(f, (img) => {
+      state.depthImage = img;
+      updateUploadCardPreviews(null, `${f.name} (${img.naturalWidth}×${img.naturalHeight})`, null, img);
+      if (state.panoImage) reconstructMesh();
+    });
+  });
 
-  function updateChronosHUD() {
-    if (!chronos.hudEl) return;
-    const badge = chronos.hudEl.querySelector('#chr-badge');
-    const fBtn = chronos.hudEl.querySelector('#chr-freeze-btn');
-    if (badge) {
-      if (chronos.reversing) { badge.textContent = 'REWIND <<'; badge.style.background = '#d97706'; }
-      else if (chronos.frozen) { badge.textContent = 'FROZEN ||'; badge.style.background = '#2563eb'; }
-      else { badge.textContent = 'LIVE >'; badge.style.background = '#0f766e'; }
+  modal.querySelector('#nxr-p-depth').addEventListener('input', (e) => {
+    state.depthIntensity = parseFloat(e.target.value);
+    modal.querySelector('#nxr-p-depth-val').textContent = `${state.depthIntensity.toFixed(2)}×`;
+    syncShaderUniforms();
+  });
+
+  modal.querySelector('#nxr-p-gamma').addEventListener('input', (e) => {
+    state.depthGamma = parseFloat(e.target.value);
+    modal.querySelector('#nxr-p-gamma-val').textContent = state.depthGamma.toFixed(2);
+    syncShaderUniforms();
+  });
+
+  modal.querySelector('#nxr-p-scale').addEventListener('input', (e) => {
+    state.worldScale = parseFloat(e.target.value);
+    modal.querySelector('#nxr-p-scale-val').textContent = `${state.worldScale.toFixed(2)}×`;
+    syncShaderUniforms();
+  });
+
+  modal.querySelector('#nxr-p-qual').addEventListener('change', (e) => {
+    state.quality = e.target.value;
+    if (state.panoImage) reconstructMesh();
+  });
+
+  const bindToggle = (sel, key, rebuild = false) => {
+    const btn = modal.querySelector(sel);
+    btn.onclick = () => {
+      state[key] = !state[key];
+      btn.classList.toggle('active', state[key]);
+      if (rebuild && state.panoImage) reconstructMesh();
+      else syncShaderUniforms();
+      updateMiniPill();
+    };
+  };
+  bindToggle('#nxr-p-ldi', 'useLdi');
+  bindToggle('#nxr-p-cut', 'usePixelCut');
+  bindToggle('#nxr-p-smooth', 'smoothDepth', true);
+  bindToggle('#nxr-p-crevice', 'crevicePop');
+  bindToggle('#nxr-p-invert', 'invertDepth', true);
+  bindToggle('#nxr-p-wire', 'showWireframe');
+  bindToggle('#nxr-p-sway', 'autoSway');
+
+  modal.querySelector('#nxr-p-build').onclick = () => {
+    if (state.panoImage) {
+      state.visible = true;
+      root.visible = true;
+      recenterToUser();
+      updateMiniPill();
+      closeModal();
     }
-    if (fBtn) {
-      fBtn.textContent = chronos.frozen ? 'Resume (F)' : 'Freeze (F)';
-      fBtn.classList.toggle('active', chronos.frozen);
+  };
+  modal.querySelector('#nxr-p-demo').onclick = loadProceduralDemo;
+  modal.querySelector('#nxr-p-recenter').onclick = () => { recenterToUser(); APP.ui?.toast?.('Panorama recentered to you.'); };
+  modal.querySelector('#nxr-p-clear').onclick = clearPanorama;
+
+  miniBar.querySelector('#nxr-m-open').onclick = openModal;
+  miniBar.querySelector('#nxr-m-recenter').onclick = () => { recenterToUser(); APP.ui?.toast?.('Panorama recentered.'); };
+  miniBar.querySelector('#nxr-m-sway').onclick = () => {
+    state.autoSway = !state.autoSway;
+    modal.querySelector('#nxr-p-sway').classList.toggle('active', state.autoSway);
+    if (!state.autoSway) root.position.copy(state.anchorPos);
+    updateMiniPill();
+  };
+  miniBar.querySelector('#nxr-m-hide').onclick = clearPanorama;
+
+  function clearPanorama() {
+    state.visible = false;
+    state.autoSway = false;
+    root.visible = false;
+    updateMiniPill();
+    closeModal();
+    APP.ui?.toast?.('360° Panorama hidden.');
+  }
+
+  // --------------------------------------------------------------------
+  // 6. FRAME UPDATE (Smooth Auto-Sway Parallax Preview)
+  // --------------------------------------------------------------------
+  const unsubFrame = APP.onUpdate((dt) => {
+    if (!state.visible || !state.hasScene) return;
+    if (state.autoSway) {
+      state.swayPhase += dt * 1.25;
+      root.position.set(
+        state.anchorPos.x - Math.sin(state.swayPhase) * 0.45 * state.worldScale,
+        state.anchorPos.y - Math.cos(state.swayPhase * 0.8) * 0.14 * state.worldScale,
+        state.anchorPos.z - Math.sin(state.swayPhase * 2.0) * 0.20 * state.worldScale
+      );
     }
-  }
+  });
 
-  function onKeyDown(e) {
-    if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
-    const k = e.key.toLowerCase();
-    if (k === 'f' && !e.repeat) toggleFreeze();
-    if (k === 'b') chronos.keysDown.add('b');
-  }
-  function onKeyUp(e) { chronos.keysDown.delete(e.key.toLowerCase()); }
-  window.addEventListener('keydown', onKeyDown);
-  window.addEventListener('keyup', onKeyUp);
-  ensureChronosHUD();
-  updateChronosHUD();
+  // --------------------------------------------------------------------
+  // 7. ABILITY HANDLER & CLEANUP FOR SANDBOX HOT-RELOAD
+  // --------------------------------------------------------------------
+  APP.pano6dof = {
+    open: openModal,
+    close: closeModal,
+    demo: loadProceduralDemo,
+    recenter: recenterToUser,
+    clear: clearPanorama,
+    state
+  };
 
-  function refreshEnvironmentCubemap(focusPos) {
-    const now = performance.now();
-    if (now - chronos.lastCubeUpdate < 260) return;
-    if (!APP.cubeCamera || !APP.renderer || !APP.scene) return;
-    chronos.lastCubeUpdate = now;
-
-    const r = APP.renderer;
-    const prevRT = r.getRenderTarget();
-    const prevXR = r.xr ? r.xr.enabled : false;
-    const hidden = [];
-    try {
-      for (const sys of chronos.systems) {
-        if (sys.hideDuringCubemap && sys.mesh) {
-          hidden.push({ obj: sys.mesh, vis: sys.mesh.visible });
-          sys.mesh.visible = false;
-        }
-      }
-      if (r.xr) r.xr.enabled = false;
-      APP.cubeCamera.position.copy(focusPos);
-      APP.cubeCamera.update(r, APP.scene);
-    } catch (_) {
-    } finally {
-      for (const h of hidden) h.obj.visible = h.vis;
-      r.setRenderTarget(prevRT);
-      if (r.xr) r.xr.enabled = prevXR;
+  APP.registerAbilityHandler('pano_6dof_studio', (cmd) => {
+    const low = String(cmd || '').toLowerCase();
+    if (!low) return { ok: true };
+    if (low.includes('demo') || low.includes('test') || low.includes('تجربة')) {
+      loadProceduralDemo();
+    } else if (low.includes('clear') || low.includes('remove') || low.includes('hide') || low.includes('close') || low.includes('ازالة') || low.includes('اخفاء')) {
+      clearPanorama();
+    } else if (low.includes('recenter') || low.includes('center') || low.includes('وسط')) {
+      recenterToUser();
+    } else {
+      openModal();
     }
-  }
-
-  function stepChronosFrame(dt) {
-    const safeDt = Math.min(0.033, Math.max(0.004, dt || 0.016));
-    updateHandKinematics(safeDt);
-    pollTimeInputs();
-
-    if (!chronos.frozen && !chronos.reversing) chronos.simTime += safeDt;
-    else if (chronos.reversing) chronos.simTime = Math.max(0, chronos.simTime - safeDt);
-
-    for (const sys of Array.from(chronos.systems)) {
-      if (typeof sys.isAlive === 'function' && !sys.isAlive()) {
-        try { sys.dispose?.(); } catch (_) {}
-        chronos.systems.delete(sys);
-        chronos.pools.delete(sys);
-        chronos.fluidTargets.delete(sys);
-        continue;
-      }
-      try { sys.step(safeDt, chronos); } catch (err) { console.warn('[Chronos]', err); }
-    }
-  }
-
-  const unsubLoop = APP.onUpdate ? APP.onUpdate(stepChronosFrame) : null;
-  if (!unsubLoop && APP.frameHooks) APP.frameHooks.add(stepChronosFrame);
-
-  APP.chronos = chronos;
-  APP.chronos.toggleFreeze = toggleFreeze;
-  APP.chronos.setReversing = setReversing;
-  APP.chronos.refreshEnvironmentCubemap = refreshEnvironmentCubemap;
-  APP.chronos.getHandPoint = getHandPoint;
-  APP.chronos.isHandInteracting = isHandInteracting;
+    return { ok: true };
+  });
 
   APP._inst2Cleanup = function () {
-    if (typeof unsubLoop === 'function') unsubLoop();
-    else APP.frameHooks?.delete(stepChronosFrame);
-    window.removeEventListener('keydown', onKeyDown);
-    window.removeEventListener('keyup', onKeyUp);
-    for (const sys of Array.from(chronos.systems)) { try { sys.dispose?.(); } catch (_) {} }
-    chronos.systems.clear();
-    chronos.pools.clear();
-    chronos.fluidTargets.clear();
-    if (chronos.hudEl && chronos.hudEl.parentNode) chronos.hudEl.parentNode.removeChild(chronos.hudEl);
+    if (typeof unsubFrame === 'function') unsubFrame();
+    if (root.parent) root.parent.remove(root);
+    bgGeo.dispose(); fgGeo.dispose(); fgWireGeo.dispose();
+    bgMat.dispose(); fgMat.dispose(); wireMat.dispose();
+    panoTex.dispose(); bgPanoTex.dispose(); depthTex.dispose();
+    if (modal.parentNode) modal.parentNode.removeChild(modal);
+    if (miniBar.parentNode) miniBar.parentNode.removeChild(miniBar);
+    delete APP.pano6dof;
   };
-
-  APP.registerAbilityHandler?.('chronos_reality_sim', function (text) {
-    const low = String(text || '').toLowerCase();
-    if (low.includes('reverse') || low.includes('rewind') || low.includes('ارجاع')) {
-      setReversing(true); setTimeout(() => setReversing(false), 1800);
-      return { ok: true, message: 'Reversing time for 1.8s.' };
-    }
-    if (low.includes('unfreeze') || low.includes('resume') || low.includes('play') || low.includes('استئناف')) {
-      toggleFreeze(false); return { ok: true, message: 'Time resumed.' };
-    }
-    toggleFreeze();
-    return { ok: true, frozen: chronos.frozen };
-  });
 })();
 @end
 
-# ----------------------------------------------------------------------
-# 2. Shared Surface-Nets 3D PBF Metaball Engine + Draggable Pouring Emitter
-# ----------------------------------------------------------------------
-@ability: spawn_water_metaballs
-@pin: Pour Water
-@desc: Spawns a grabbable, draggable 3D Water Emitter Nozzle that pours real PBF Surface-Nets Metaball liquid. Interacts smoothly with hands & pools without skittering away.
-@match: make water | pour water | water emitter | water pouring | metaball | ماء | سكب الماء | صنبور ماء
+@ability: pano_6dof_demo
+@label: 360° Demo Scene
+@desc: Instantly builds the procedural 360° LDI spatial demo scene.
+@match: demo panorama | test panorama | panorama demo | تجربة البانوراما
 @code:
-(function () {
-  const THREE = APP.THREE;
-  const chronos = APP.chronos;
-  if (!THREE || !APP.scene || !chronos) return { ok: false, error: 'Chronos not ready.' };
-
-  // Build shared PBF + Surface-Nets Metaball simulation helper if not yet built
-  function createPBFMetaballEngine(originPos, maxP = 640) {
-    // World-space bounding domain centered around originPos (never grabbable as a box!)
-    const BOX_X = 1.65, BOX_Y = 1.45, BOX_Z = 1.65;
-    const HX = BOX_X * 0.5, HZ = BOX_Z * 0.5;
-    const NX = 44, NY = 38, NZ = 44;
-    const DX = BOX_X / NX, DY = BOX_Y / NY, DZ = BOX_Z / NZ;
-    const CELL_COUNT = NX * NY * NZ;
-
-    const posX = new Float32Array(maxP), posY = new Float32Array(maxP), posZ = new Float32Array(maxP);
-    const prevX = new Float32Array(maxP), prevY = new Float32Array(maxP), prevZ = new Float32Array(maxP);
-    const velX = new Float32Array(maxP), velY = new Float32Array(maxP), velZ = new Float32Array(maxP);
-    const memVX = new Float32Array(maxP), memVY = new Float32Array(maxP), memVZ = new Float32Array(maxP);
-    const life = new Float32Array(maxP);
-    const lambda = new Float32Array(maxP), dpx = new Float32Array(maxP), dpy = new Float32Array(maxP), dpz = new Float32Array(maxP);
-    let activeCount = 0;
-
-    const cellHead = new Int32Array(CELL_COUNT), nextP = new Int32Array(maxP);
-    const FIELD_NX = NX + 1, FIELD_NY = NY + 1, FIELD_NZ = NZ + 1;
-    const scalarField = new Float32Array(FIELD_NX * FIELD_NY * FIELD_NZ);
-    const cellVert = new Int32Array(CELL_COUNT);
-
-    const MAX_VERTS = 28000, MAX_TRIS = 56000;
-    const outPos = new Float32Array(MAX_VERTS * 3), outNorm = new Float32Array(MAX_VERTS * 3), outIdx = new Uint32Array(MAX_TRIS * 3);
-
-    const geo = new THREE.BufferGeometry();
-    const posAttr = new THREE.BufferAttribute(outPos, 3); posAttr.setUsage(THREE.DynamicDrawUsage);
-    const normAttr = new THREE.BufferAttribute(outNorm, 3); normAttr.setUsage(THREE.DynamicDrawUsage);
-    const idxAttr = new THREE.BufferAttribute(outIdx, 1); idxAttr.setUsage(THREE.DynamicDrawUsage);
-    geo.setAttribute('position', posAttr);
-    geo.setAttribute('normal', normAttr);
-    geo.setIndex(idxAttr);
-
-    const mat = new THREE.MeshPhysicalMaterial({
-      color: APP.isAR ? 0xe0f2fe : 0xcce8ff,
-      roughness: 0.025,
-      metalness: 0.03,
-      clearcoat: 1.0,
-      clearcoatRoughness: 0.02,
-      ior: 1.333,
-      reflectivity: 1.0,
-      envMap: APP.cubeRenderTarget?.texture || APP.roomEnvTexture || null,
-      envMapIntensity: 2.0,
-      transparent: true,
-      opacity: APP.isAR ? 0.72 : 0.88,
-      transmission: APP.isAR ? 0.0 : 0.72,
-      thickness: 0.32,
-      attenuationColor: new THREE.Color(0x0284c7),
-      attenuationDistance: 0.65
-    });
-
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.frustumCulled = false;
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
-
-    const worldDomain = new THREE.Group();
-    worldDomain.name = 'Metaball_Fluid_Domain';
-    worldDomain.position.set(originPos.x, 0, originPos.z);
-    worldDomain.add(mesh);
-    APP.scene.add(worldDomain);
-
-    let writeCursor = 0;
-    function spawnParticle(wx, wy, wz, vx, vy, vz, maxLife = 12.0) {
-      const lx = THREE.MathUtils.clamp(wx - worldDomain.position.x, -HX + 0.04, HX - 0.04);
-      const ly = THREE.MathUtils.clamp(wy, 0.02, BOX_Y - 0.02);
-      const lz = THREE.MathUtils.clamp(wz - worldDomain.position.z, -HZ + 0.04, HZ - 0.04);
-
-      const idx = activeCount < maxP ? activeCount++ : (writeCursor = (writeCursor + 1) % maxP);
-      posX[idx] = prevX[idx] = lx;
-      posY[idx] = prevY[idx] = ly;
-      posZ[idx] = prevZ[idx] = lz;
-      velX[idx] = vx; velY[idx] = vy; velZ[idx] = vz;
-      memVX[idx] = memVY[idx] = memVZ[idx] = 0;
-      life[idx] = maxLife;
-    }
-
-    const H = 0.088, H2 = H * H, REST_DENSITY = 1100.0;
-    const POLY6 = 315.0 / (64.0 * Math.PI * Math.pow(H, 9));
-    const SPIKY = -45.0 / (Math.PI * Math.pow(H, 6));
-    const EPSILON = 135.0;
-
-    function handleHands(isFrozen) {
-      const hands = APP.hands || {};
-      const ox = worldDomain.position.x, oz = worldDomain.position.z;
-
-      for (const [hk, h] of Object.entries(hands)) {
-        if (!chronos.isHandInteracting(hk, h)) continue;
-        const hp = chronos.getHandPoint(h);
-        if (!hp) continue;
-        // Skip hand if it is currently holding the nozzle itself
-        if (h.heldEntity && h.heldEntity.category === 'fluid_emitter') continue;
-
-        const lhx = hp.x - ox, lhy = hp.y, lhz = hp.z - oz;
-        if (lhx < -HX - 0.14 || lhx > HX + 0.14 || lhy < -0.05 || lhy > BOX_Y + 0.14 || lhz < -HZ - 0.14 || lhz > HZ + 0.14) continue;
-
-        const hv = chronos.handVel.get(hk) || new THREE.Vector3();
-        const grabDown = !!(h.pinching || h.trigger || h.gripping);
-        const R = grabDown && isFrozen ? 0.14 : 0.082;
-        const R2 = R * R;
-
-        for (let i = 0; i < activeCount; i++) {
-          const dx = posX[i] - lhx, dy = posY[i] - lhy, dz = posZ[i] - lhz;
-          const d2 = dx * dx + dy * dy + dz * dz;
-          if (d2 >= R2) continue;
-
-          if (isFrozen && grabDown) {
-            // Smoothly drag frozen water & memorize hand velocity
-            posX[i] += hv.x * 0.016;
-            posY[i] = Math.max(0.015, posY[i] + hv.y * 0.016);
-            posZ[i] += hv.z * 0.016;
-            memVX[i] = memVX[i] * 0.6 + hv.x * 0.75;
-            memVY[i] = memVY[i] * 0.6 + hv.y * 0.75;
-            memVZ[i] = memVZ[i] * 0.6 + hv.z * 0.75;
-          } else {
-            // Pure kinematic boundary + viscous tangential spreading (NO repulsive blast!)
-            const d = Math.sqrt(Math.max(1e-7, d2));
-            const nx = dx / d, ny = dy / d, nz = dz / d;
-            posX[i] = lhx + nx * R;
-            posY[i] = Math.max(0.015, lhy + ny * R);
-            posZ[i] = lhz + nz * R;
-
-            const vRelX = velX[i] - hv.x, vRelY = velY[i] - hv.y, vRelZ = velZ[i] - hv.z;
-            const vn = vRelX * nx + vRelY * ny + vRelZ * nz;
-
-            if (isFrozen) {
-              memVX[i] = memVX[i] * 0.5 + hv.x * 0.85;
-              memVY[i] = memVY[i] * 0.5 + hv.y * 0.85;
-              memVZ[i] = memVZ[i] * 0.5 + hv.z * 0.85;
-            } else {
-              // Cancel inward normal velocity & transfer smooth tangential hand drag + splash spread
-              if (vn < 0) {
-                velX[i] -= vn * nx * 1.05;
-                velY[i] -= vn * ny * 1.05;
-                velZ[i] -= vn * nz * 1.05;
-              }
-              velX[i] = THREE.MathUtils.lerp(velX[i], hv.x * 1.05, 0.24);
-              velY[i] = THREE.MathUtils.lerp(velY[i], hv.y * 1.05, 0.24);
-              velZ[i] = THREE.MathUtils.lerp(velZ[i], hv.z * 1.05, 0.24);
-            }
-          }
-        }
-      }
-    }
-
-    function stepPBF(dt) {
-      const ox = worldDomain.position.x, oz = worldDomain.position.z;
-
-      for (let i = 0; i < activeCount; i++) {
-        life[i] -= dt;
-        if (life[i] <= 0) {
-          // Swap-remove expired splash particle
-          const last = --activeCount;
-          if (i < last) {
-            posX[i] = posX[last]; posY[i] = posY[last]; posZ[i] = posZ[last];
-            prevX[i] = prevX[last]; prevY[i] = prevY[last]; prevZ[i] = prevZ[last];
-            velX[i] = velX[last]; velY[i] = velY[last]; velZ[i] = velZ[last];
-            memVX[i] = memVX[last]; memVY[i] = memVY[last]; memVZ[i] = memVZ[last];
-            life[i] = life[last];
-          }
-          i--;
-          continue;
-        }
-        prevX[i] = posX[i]; prevY[i] = posY[i]; prevZ[i] = posZ[i];
-        velY[i] -= 9.81 * dt;
-        posX[i] += velX[i] * dt;
-        posY[i] += velY[i] * dt;
-        posZ[i] += velZ[i] * dt;
-      }
-
-      cellHead.fill(-1);
-      for (let i = 0; i < activeCount; i++) {
-        const cx = Math.max(0, Math.min(NX - 1, Math.floor((posX[i] + HX) / DX)));
-        const cy = Math.max(0, Math.min(NY - 1, Math.floor(posY[i] / DY)));
-        const cz = Math.max(0, Math.min(NZ - 1, Math.floor((posZ[i] + HZ) / DZ)));
-        const cIdx = (cy * NZ + cz) * NX + cx;
-        nextP[i] = cellHead[cIdx];
-        cellHead[cIdx] = i;
-      }
-
-      for (let iter = 0; iter < 3; iter++) {
-        for (let i = 0; i < activeCount; i++) {
-          const px = posX[i], py = posY[i], pz = posZ[i];
-          const cx = Math.max(0, Math.min(NX - 1, Math.floor((px + HX) / DX)));
-          const cy = Math.max(0, Math.min(NY - 1, Math.floor(py / DY)));
-          const cz = Math.max(0, Math.min(NZ - 1, Math.floor((pz + HZ) / DZ)));
-
-          let rho = 0, sumGradSq = 0, gIX = 0, gIY = 0, gIZ = 0;
-          for (let oy = -2; oy <= 2; oy++) {
-            const ny = cy + oy; if (ny < 0 || ny >= NY) continue;
-            for (let oz = -2; oz <= 2; oz++) {
-              const nz = cz + oz; if (nz < 0 || nz >= NZ) continue;
-              for (let ox2 = -2; ox2 <= 2; ox2++) {
-                const nx = cx + ox2; if (nx < 0 || nx >= NX) continue;
-                let j = cellHead[(ny * NZ + nz) * NX + nx];
-                while (j !== -1) {
-                  const dx = px - posX[j], dy = py - posY[j], dz = pz - posZ[j];
-                  const r2 = dx * dx + dy * dy + dz * dz;
-                  if (r2 < H2) {
-                    const diff = H2 - r2;
-                    rho += POLY6 * diff * diff * diff;
-                    if (j !== i && r2 > 1e-9) {
-                      const r = Math.sqrt(r2), hr = H - r;
-                      const g = (SPIKY * hr * hr) / (r * REST_DENSITY);
-                      const gx = dx * g, gy = dy * g, gz = dz * g;
-                      gIX += gx; gIY += gy; gIZ += gz;
-                      sumGradSq += gx * gx + gy * gy + gz * gz;
-                    }
-                  }
-                  j = nextP[j];
-                }
-              }
-            }
-          }
-          sumGradSq += gIX * gIX + gIY * gIY + gIZ * gIZ;
-          const C = rho / REST_DENSITY - 1.0;
-          lambda[i] = C > 0 ? -C / (sumGradSq + EPSILON) : 0.0;
-        }
-
-        for (let i = 0; i < activeCount; i++) {
-          const px = posX[i], py = posY[i], pz = posZ[i];
-          const cx = Math.max(0, Math.min(NX - 1, Math.floor((px + HX) / DX)));
-          const cy = Math.max(0, Math.min(NY - 1, Math.floor(py / DY)));
-          const cz = Math.max(0, Math.min(NZ - 1, Math.floor((pz + HZ) / DZ)));
-          let corrX = 0, corrY = 0, corrZ = 0;
-          for (let oy = -2; oy <= 2; oy++) {
-            const ny = cy + oy; if (ny < 0 || ny >= NY) continue;
-            for (let oz = -2; oz <= 2; oz++) {
-              const nz = cz + oz; if (nz < 0 || nz >= NZ) continue;
-              for (let ox2 = -2; ox2 <= 2; ox2++) {
-                const nx = cx + ox2; if (nx < 0 || nx >= NX) continue;
-                let j = cellHead[(ny * NZ + nz) * NX + nx];
-                while (j !== -1) {
-                  if (j !== i) {
-                    const dx = px - posX[j], dy = py - posY[j], dz = pz - posZ[j];
-                    const r2 = dx * dx + dy * dy + dz * dz;
-                    if (r2 < H2 && r2 > 1e-9) {
-                      const r = Math.sqrt(r2), hr = H - r;
-                      const s = ((lambda[i] + lambda[j]) * SPIKY * hr * hr) / (r * REST_DENSITY);
-                      corrX += dx * s; corrY += dy * s; corrZ += dz * s;
-                    }
-                  }
-                  j = nextP[j];
-                }
-              }
-            }
-          }
-          dpx[i] = corrX; dpy[i] = corrY; dpz[i] = corrZ;
-        }
-
-        for (let i = 0; i < activeCount; i++) {
-          posX[i] = Math.max(-HX + 0.03, Math.min(HX - 0.03, posX[i] + dpx[i]));
-          posY[i] = Math.max(0.015, Math.min(BOX_Y - 0.02, posY[i] + dpy[i]));
-          posZ[i] = Math.max(-HZ + 0.03, Math.min(HZ - 0.03, posZ[i] + dpz[i]));
-        }
-      }
-
-      const invDt = 1.0 / dt;
-      for (let i = 0; i < activeCount; i++) {
-        velX[i] = (posX[i] - prevX[i]) * invDt * 0.992;
-        velY[i] = (posY[i] - prevY[i]) * invDt * 0.992;
-        velZ[i] = (posZ[i] - prevZ[i]) * invDt * 0.992;
-
-        // If hitting an active Interactive Pool, feed ripple & absorb splash droplet!
-        const wx = ox + posX[i], wy = posY[i], wz = oz + posZ[i];
-        let absorbedByPool = false;
-        for (const pool of chronos.pools) {
-          if (pool.tryAbsorbSplash(wx, wy, wz, velY[i])) {
-            absorbedByPool = true;
-            break;
-          }
-        }
-        if (absorbedByPool) {
-          life[i] = 0;
-          continue;
-        }
-
-        if (posY[i] <= 0.018 && velY[i] < 0) {
-          velY[i] *= -0.15;
-          velX[i] *= 0.96;
-          velZ[i] *= 0.96;
-        }
-      }
-    }
-
-    const META_R = 0.064, META_R2 = META_R * META_R, ISO = 0.36;
-    const cOffsets = [[0,0,0],[1,0,0],[1,1,0],[0,1,0],[0,0,1],[1,0,1],[1,1,1],[0,1,1]];
-    const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
-    const cv = new Float32Array(8);
-
-    function buildMetaballMesh() {
-      if (activeCount === 0) { geo.setDrawRange(0, 0); return; }
-      scalarField.fill(0);
-      let minI = NX, maxI = 0, minJ = NY, maxJ = 0, minK = NZ, maxK = 0;
-      const radI = Math.ceil(META_R / DX) + 1, radJ = Math.ceil(META_R / DY) + 1, radK = Math.ceil(META_R / DZ) + 1;
-
-      for (let p = 0; p < activeCount; p++) {
-        const gx = (posX[p] + HX) / DX, gy = posY[p] / DY, gz = (posZ[p] + HZ) / DZ;
-        const i0 = Math.max(0, Math.floor(gx) - radI), i1 = Math.min(NX, Math.ceil(gx) + radI);
-        const j0 = Math.max(0, Math.floor(gy) - radJ), j1 = Math.min(NY, Math.ceil(gy) + radJ);
-        const k0 = Math.max(0, Math.floor(gz) - radK), k1 = Math.min(NZ, Math.ceil(gz) + radK);
-        if (i0 < minI) minI = i0; if (i1 > maxI) maxI = i1;
-        if (j0 < minJ) minJ = j0; if (j1 > maxJ) maxJ = j1;
-        if (k0 < minK) minK = k0; if (k1 > maxK) maxK = k1;
-
-        for (let j = j0; j <= j1; j++) {
-          const wy = j * DY - posY[p], wy2 = wy * wy;
-          if (wy2 >= META_R2) continue;
-          for (let k = k0; k <= k1; k++) {
-            const wz = k * DZ - HZ - posZ[p], wyz2 = wy2 + wz * wz;
-            if (wyz2 >= META_R2) continue;
-            const rowOff = (j * FIELD_NZ + k) * FIELD_NX;
-            for (let i = i0; i <= i1; i++) {
-              const wx = i * DX - HX - posX[p], r2 = wyz2 + wx * wx;
-              if (r2 < META_R2) { const t = 1.0 - r2 / META_R2; scalarField[rowOff + i] += t * t * t; }
-            }
-          }
-        }
-      }
-
-      if (minI >= maxI || minJ >= maxJ || minK >= maxK) { geo.setDrawRange(0, 0); return; }
-
-      cellVert.fill(-1);
-      let vCount = 0;
-      const ci0 = Math.max(0, minI), ci1 = Math.min(NX - 1, maxI);
-      const cj0 = Math.max(0, minJ), cj1 = Math.min(NY - 1, maxJ);
-      const ck0 = Math.max(0, minK), ck1 = Math.min(NZ - 1, maxK);
-
-      for (let j = cj0; j <= cj1; j++) {
-        for (let k = ck0; k <= ck1; k++) {
-          for (let i = ci0; i <= ci1; i++) {
-            let mask = 0;
-            for (let c = 0; c < 8; c++) {
-              const val = scalarField[((j + cOffsets[c][1]) * FIELD_NZ + (k + cOffsets[c][2])) * FIELD_NX + (i + cOffsets[c][0])];
-              cv[c] = val;
-              if (val >= ISO) mask |= (1 << c);
-            }
-            if (mask === 0 || mask === 255) continue;
-
-            let sx = 0, sy = 0, sz = 0, hits = 0;
-            for (let e = 0; e < 12; e++) {
-              const a = edges[e][0], b = edges[e][1];
-              if (((mask >> a) & 1) === ((mask >> b) & 1)) continue;
-              const t = (ISO - cv[a]) / (cv[b] - cv[a] || 1e-6);
-              sx += cOffsets[a][0] + t * (cOffsets[b][0] - cOffsets[a][0]);
-              sy += cOffsets[a][1] + t * (cOffsets[b][1] - cOffsets[a][1]);
-              sz += cOffsets[a][2] + t * (cOffsets[b][2] - cOffsets[a][2]);
-              hits++;
-            }
-            if (!hits || vCount >= MAX_VERTS) continue;
-
-            const invH = 1.0 / hits;
-            const vx = (i + sx * invH) * DX - HX, vy = (j + sy * invH) * DY, vz = (k + sz * invH) * DZ - HZ;
-            const iL = Math.max(0, i - 1), iR = Math.min(FIELD_NX - 1, i + 2);
-            const jD = Math.max(0, j - 1), jU = Math.min(FIELD_NY - 1, j + 2);
-            const kB = Math.max(0, k - 1), kF = Math.min(FIELD_NZ - 1, k + 2);
-            const gx = scalarField[(j * FIELD_NZ + k) * FIELD_NX + iL] - scalarField[(j * FIELD_NZ + k) * FIELD_NX + iR];
-            const gy = scalarField[(jD * FIELD_NZ + k) * FIELD_NX + i] - scalarField[(jU * FIELD_NZ + k) * FIELD_NX + i];
-            const gz = scalarField[(j * FIELD_NZ + kB) * FIELD_NX + i] - scalarField[(j * FIELD_NZ + kF) * FIELD_NX + i];
-            const nLen = Math.hypot(gx, gy, gz) || 1.0;
-
-            const vid = vCount++;
-            outPos[vid * 3] = vx; outPos[vid * 3 + 1] = vy; outPos[vid * 3 + 2] = vz;
-            outNorm[vid * 3] = gx / nLen; outNorm[vid * 3 + 1] = gy / nLen; outNorm[vid * 3 + 2] = gz / nLen;
-            cellVert[(j * NZ + k) * NX + i] = vid;
-          }
-        }
-      }
-
-      let iCount = 0;
-      const emitQuad = (a, b, c, d, flip) => {
-        if (a < 0 || b < 0 || c < 0 || d < 0 || iCount + 6 > MAX_TRIS * 3) return;
-        if (!flip) { outIdx[iCount++] = a; outIdx[iCount++] = b; outIdx[iCount++] = c; outIdx[iCount++] = a; outIdx[iCount++] = c; outIdx[iCount++] = d; }
-        else { outIdx[iCount++] = a; outIdx[iCount++] = c; outIdx[iCount++] = b; outIdx[iCount++] = a; outIdx[iCount++] = d; outIdx[iCount++] = c; }
-      };
-
-      for (let j = Math.max(1, cj0); j <= cj1; j++) {
-        for (let k = Math.max(1, ck0); k <= ck1; k++) {
-          for (let i = Math.max(1, ci0); i <= ci1; i++) {
-            const base = (j * FIELD_NZ + k) * FIELD_NX + i;
-            const v0 = scalarField[base] >= ISO;
-            if (i < NX && v0 !== (scalarField[base + 1] >= ISO)) {
-              emitQuad(cellVert[(j * NZ + k) * NX + i], cellVert[((j - 1) * NZ + k) * NX + i], cellVert[((j - 1) * NZ + (k - 1)) * NX + i], cellVert[(j * NZ + (k - 1)) * NX + i], !v0);
-            }
-            if (j < NY && v0 !== (scalarField[((j + 1) * FIELD_NZ + k) * FIELD_NX + i] >= ISO)) {
-              emitQuad(cellVert[(j * NZ + k) * NX + i], cellVert[(j * NZ + (k - 1)) * NX + i], cellVert[(j * NZ + (k - 1)) * NX + (i - 1)], cellVert[(j * NZ + k) * NX + (i - 1)], !v0);
-            }
-            if (k < NZ && v0 !== (scalarField[(j * FIELD_NZ + (k + 1)) * FIELD_NX + i] >= ISO)) {
-              emitQuad(cellVert[(j * NZ + k) * NX + i], cellVert[(j * NZ + k) * NX + (i - 1)], cellVert[((j - 1) * NZ + k) * NX + (i - 1)], cellVert[((j - 1) * NZ + k) * NX + i], !v0);
-            }
-          }
-        }
-      }
-      posAttr.needsUpdate = true; normAttr.needsUpdate = true; idxAttr.needsUpdate = true;
-      geo.setDrawRange(0, iCount);
-      geo.computeBoundingSphere();
-    }
-
-    const histRing = [];
-    const MAX_HIST = 180;
-    let tick = 0;
-
-    return {
-      worldDomain, mesh, spawnParticle, buildMetaballMesh,
-      recenter(wx, wz) { worldDomain.position.set(wx, 0, wz); },
-      onFreezeChange(isFrozen) {
-        if (!isFrozen) {
-          for (let i = 0; i < activeCount; i++) {
-            velX[i] += memVX[i]; velY[i] += memVY[i]; velZ[i] += memVZ[i];
-            memVX[i] = memVY[i] = memVZ[i] = 0;
-          }
-        }
-      },
-      step(dt, ch) {
-        if (ch.reversing) {
-          if (histRing.length) {
-            const s = histRing.pop();
-            activeCount = s.c;
-            posX.set(s.px); posY.set(s.py); posZ.set(s.pz);
-            prevX.set(s.px); prevY.set(s.py); prevZ.set(s.pz);
-            velX.set(s.vx); velY.set(s.vy); velZ.set(s.vz);
-            life.set(s.lf);
-          }
-        } else if (ch.frozen) {
-          handleHands(true);
-        } else {
-          const sub = dt * 0.5;
-          stepPBF(sub);
-          handleHands(false);
-          stepPBF(sub);
-          if ((tick++ & 1) === 0) {
-            histRing.push({
-              c: activeCount,
-              px: posX.slice(0, activeCount), py: posY.slice(0, activeCount), pz: posZ.slice(0, activeCount),
-              vx: velX.slice(0, activeCount), vy: velY.slice(0, activeCount), vz: velZ.slice(0, activeCount),
-              lf: life.slice(0, activeCount)
-            });
-            if (histRing.length > MAX_HIST) histRing.shift();
-          }
-        }
-        buildMetaballMesh();
-      },
-      dispose() {
-        geo.dispose(); mat.dispose();
-        if (worldDomain.parent) worldDomain.parent.remove(worldDomain);
-      }
-    };
-  }
-  APP.chronos.createPBFMetaballEngine = createPBFMetaballEngine;
-
-  // Build Draggable Metallic Water Nozzle Emitter
-  const nozzleGroup = new THREE.Group();
-  nozzleGroup.name = 'Water_Pour_Nozzle';
-  const metalMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.9, roughness: 0.22 });
-  const gripMat = new THREE.MeshStandardMaterial({ color: 0x0284c7, roughness: 0.55, metalness: 0.15 });
-  const body = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.028, 0.14, 18), gripMat);
-  const spout = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.022, 0.075, 16), metalMat);
-  spout.position.set(0, -0.095, -0.022);
-  spout.rotation.x = 0.42;
-  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.026, 0.004, 8, 20), metalMat);
-  ring.rotation.x = Math.PI / 2;
-  ring.position.y = 0.04;
-  const mouthNode = new THREE.Object3D();
-  mouthNode.position.set(0, -0.132, -0.038);
-  nozzleGroup.add(body, spout, ring, mouthNode);
-
-  const sp = APP.getSpawnPosition ? APP.getSpawnPosition(0.95, true) : new THREE.Vector3(0, 0, -0.95);
-  nozzleGroup.position.set(sp.x, 1.08, sp.z);
-  APP.scene.add(nozzleGroup);
-
-  const nozzleEnt = APP.registerEntity(nozzleGroup, {
-    name: 'Water Pour Nozzle',
-    category: 'fluid_emitter',
-    grabbable: true,
-    holdable: true,
-    physics: { gravity: false, enabled: false }
-  });
-
-  // Share engine with any existing pool or create dedicated PBF domain
-  const engine = createPBFMetaballEngine(nozzleGroup.position, 640);
-  let pouringOn = true;
-  let pourAccum = 0;
-  const mouthW = new THREE.Vector3(), spoutDir = new THREE.Vector3();
-
-  // Poke nozzle to toggle pouring ON/OFF
-  body.userData.onPoke = () => {
-    pouringOn = !pouringOn;
-    APP.ui?.toast?.('Water Nozzle: ' + (pouringOn ? 'POURING' : 'PAUSED'), 1400);
-  };
-  APP.pokeTargets?.add(body);
-
-  const sysHandle = {
-    mesh: engine.mesh,
-    hideDuringCubemap: true,
-    isAlive: () => !!(nozzleGroup.parent && APP.entities.includes(nozzleEnt)),
-    onFreezeChange(isFrozen) { engine.onFreezeChange(isFrozen); },
-    step(dt, ch) {
-      nozzleGroup.updateMatrixWorld(true);
-      mouthNode.getWorldPosition(mouthW);
-      spoutDir.set(0, -1, -0.35).applyQuaternion(nozzleGroup.quaternion).normalize();
-
-      // Keep fluid domain centered beneath nozzle when nozzle moves far
-      if (Math.hypot(mouthW.x - engine.worldDomain.position.x, mouthW.z - engine.worldDomain.position.z) > 0.45) {
-        engine.recenter(mouthW.x, mouthW.z);
-      }
-
-      if (!ch.frozen && !ch.reversing && pouringOn) {
-        pourAccum += dt * 155;
-        while (pourAccum >= 1) {
-          pourAccum -= 1;
-          const jx = (Math.random() - 0.5) * 0.014, jz = (Math.random() - 0.5) * 0.014;
-          engine.spawnParticle(
-            mouthW.x + jx, mouthW.y, mouthW.z + jz,
-            spoutDir.x * 1.15 + jx * 4, spoutDir.y * 1.15, spoutDir.z * 1.15 + jz * 4,
-            10.0
-          );
-        }
-      }
-
-      engine.step(dt, ch);
-      if (!APP.isAR) ch.refreshEnvironmentCubemap(mouthW);
-    },
-    dispose() {
-      APP.pokeTargets?.delete(body);
-      engine.dispose();
-    }
-  };
-
-  chronos.systems.add(sysHandle);
-  return { ok: true, id: nozzleEnt.id, message: 'Spawned draggable Water Pour Nozzle! Grab & tilt it to pour metaballs, or touch the stream.' };
-})();
+APP.pano6dof?.demo?.();
 @end
 
-# ----------------------------------------------------------------------
-# 3. Interactive Shallow-Water Pool + Object Splash & Buoyancy
-# ----------------------------------------------------------------------
-@ability: spawn_water_pool
-@pin: Water Pool
-@desc: Spawns an interactive 56x56 Shallow-Water Wave Pool. Throw any object or slap your hands into it to trigger real 3D wave ripples, buoyancy, and 3D metaball splash crowns.
-@match: water pool | make pool | pool | splash | حوض ماء | مسبح | بركة
+@ability: pano_6dof_recenter
+@label: Recenter 360°
+@desc: Recenters the active 360° depth panorama onto your current head position.
+@match: recenter panorama | center panorama | وسط البانوراما
 @code:
-(function () {
-  const THREE = APP.THREE;
-  const chronos = APP.chronos;
-  if (!THREE || !APP.scene || !chronos) return { ok: false, error: 'Chronos not ready.' };
-
-  const PW = 1.72, PD = 1.72, WATER_H = 0.28;
-  const GN = 52;
-  const G_DX = PW / (GN - 1);
-  const hCur = new Float32Array(GN * GN);
-  const hVel = new Float32Array(GN * GN);
-  const hMem = new Float32Array(GN * GN);
-
-  const sp = APP.getSpawnPosition ? APP.getSpawnPosition(1.35, true) : new THREE.Vector3(0, 0, -1.35);
-  const poolGroup = new THREE.Group();
-  poolGroup.name = 'Interactive_Water_Pool';
-  poolGroup.position.set(sp.x, 0, sp.z);
-  APP.scene.add(poolGroup);
-
-  // Glass + slate basin enclosure
-  const wallMat = new THREE.MeshPhysicalMaterial({ color: 0x94a3b8, roughness: 0.08, metalness: 0.1, transmission: 0.72, transparent: true, opacity: 0.45, ior: 1.5 });
-  const floorMat = new THREE.MeshStandardMaterial({ color: 0x0f2942, roughness: 0.65, metalness: 0.15 });
-  const rimMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.45, metalness: 0.6 });
-
-  const basinFloor = new THREE.Mesh(new THREE.BoxGeometry(PW + 0.06, 0.025, PD + 0.06), floorMat);
-  basinFloor.position.y = 0.0125;
-  basinFloor.receiveShadow = true;
-  poolGroup.add(basinFloor);
-
-  const wallH = WATER_H + 0.10, wallT = 0.025;
-  const wFront = new THREE.Mesh(new THREE.BoxGeometry(PW + wallT * 2, wallH, wallT), wallMat); wFront.position.set(0, wallH * 0.5, PD * 0.5 + wallT * 0.5);
-  const wBack = wFront.clone(); wBack.position.z = -PD * 0.5 - wallT * 0.5;
-  const wLeft = new THREE.Mesh(new THREE.BoxGeometry(wallT, wallH, PD), wallMat); wLeft.position.set(-PW * 0.5 - wallT * 0.5, wallH * 0.5, 0);
-  const wRight = wLeft.clone(); wRight.position.x = PW * 0.5 + wallT * 0.5;
-  const rimBar = new THREE.Mesh(new THREE.BoxGeometry(PW + 0.08, 0.02, 0.03), rimMat);
-  poolGroup.add(wFront, wBack, wLeft, wRight);
-
-  // Dynamic subdivided wave surface
-  const surfGeo = new THREE.PlaneGeometry(PW, PD, GN - 1, GN - 1);
-  surfGeo.rotateX(-Math.PI / 2);
-  const surfMat = new THREE.MeshPhysicalMaterial({
-    color: APP.isAR ? 0x7dd3fc : 0xbae6fd,
-    roughness: 0.03,
-    metalness: 0.05,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.02,
-    ior: 1.333,
-    reflectivity: 1.0,
-    envMap: APP.cubeRenderTarget?.texture || APP.roomEnvTexture || null,
-    envMapIntensity: 2.0,
-    transparent: true,
-    opacity: APP.isAR ? 0.65 : 0.82,
-    transmission: APP.isAR ? 0.0 : 0.65,
-    thickness: 0.4,
-    attenuationColor: new THREE.Color(0x0369a1),
-    attenuationDistance: 0.55
-  });
-
-  const surfMesh = new THREE.Mesh(surfGeo, surfMat);
-  surfMesh.position.y = WATER_H;
-  surfMesh.receiveShadow = true;
-  poolGroup.add(surfMesh);
-
-  const poolEnt = APP.registerEntity(poolGroup, {
-    name: 'Interactive Water Pool',
-    category: 'fluid_pool',
-    grabbable: false,
-    physics: { enabled: false }
-  });
-
-  // Companion 3D PBF Metaball splash crown engine
-  const splashEngine = chronos.createPBFMetaballEngine ? chronos.createPBFMetaballEngine(poolGroup.position, 420) : null;
-
-  function triggerWaveAndSplash(wx, wz, strength, spawnMetaballs = true) {
-    const lx = wx - poolGroup.position.x, lz = wz - poolGroup.position.z;
-    if (Math.abs(lx) > PW * 0.48 || Math.abs(lz) > PD * 0.48) return;
-
-    const gi = Math.round((lx / PW + 0.5) * (GN - 1));
-    const gj = Math.round((lz / PD + 0.5) * (GN - 1));
-    const rad = 2;
-    for (let dj = -rad; dj <= rad; dj++) {
-      for (let di = -rad; di <= rad; di++) {
-        const ii = gi + di, jj = gj + dj;
-        if (ii <= 0 || ii >= GN - 1 || jj <= 0 || jj >= GN - 1) continue;
-        const d = Math.hypot(di, dj);
-        if (d <= rad) {
-          const w = 1.0 - d / (rad + 0.5);
-          if (chronos.frozen) hMem[jj * GN + ii] -= strength * w * 1.4;
-          else hVel[jj * GN + ii] -= strength * w * 1.4;
-        }
-      }
-    }
-
-    if (spawnMetaballs && splashEngine && !chronos.frozen && !chronos.reversing && Math.abs(strength) > 0.35) {
-      const count = Math.min(28, Math.floor(Math.abs(strength) * 14));
-      for (let k = 0; k < count; k++) {
-        const a = (k / count) * Math.PI * 2 + Math.random() * 0.4;
-        const r = 0.03 + Math.random() * 0.05;
-        const spd = 0.7 + Math.random() * Math.min(2.4, Math.abs(strength) * 1.2);
-        splashEngine.spawnParticle(
-          wx + Math.cos(a) * r, WATER_H + 0.04, wz + Math.sin(a) * r,
-          Math.cos(a) * spd * 0.65, spd * 1.35, Math.sin(a) * spd * 0.65,
-          1.45
-        );
-      }
-    }
-  }
-
-  function stepWaveGrid(dt) {
-    const c2 = 4.2 / (G_DX * G_DX);
-    const subDt = Math.min(0.012, dt * 0.5);
-    for (let step = 0; step < 2; step++) {
-      for (let j = 1; j < GN - 1; j++) {
-        const row = j * GN;
-        for (let i = 1; i < GN - 1; i++) {
-          const idx = row + i;
-          const lap = hCur[idx - 1] + hCur[idx + 1] + hCur[idx - GN] + hCur[idx + GN] - 4.0 * hCur[idx];
-          hVel[idx] += lap * c2 * subDt * 0.012;
-          hVel[idx] *= 0.991;
-        }
-      }
-      for (let k = 0; k < GN * GN; k++) {
-        hCur[k] = THREE.MathUtils.clamp(hCur[k] + hVel[k] * subDt, -0.14, 0.14);
-      }
-    }
-  }
-
-  function syncSurfaceGeometry() {
-    const posA = surfGeo.attributes.position;
-    for (let j = 0; j < GN; j++) {
-      for (let i = 0; i < GN; i++) {
-        const idx = j * GN + i;
-        posA.setY(idx, hCur[idx]);
-      }
-    }
-    posA.needsUpdate = true;
-    surfGeo.computeVertexNormals();
-  }
-
-  // Interact with ALL thrown/falling scene objects & hands
-  const objInWaterPrev = new Map();
-  const tmpBox = new THREE.Box3(), tmpC = new THREE.Vector3();
-
-  function interactObjectsAndHands(dt) {
-    const px0 = poolGroup.position.x, pz0 = poolGroup.position.z;
-
-    // 1. Hands touching/splashing pool
-    for (const [hk, h] of Object.entries(APP.hands || {})) {
-      if (!chronos.isHandInteracting(hk, h)) continue;
-      const hp = chronos.getHandPoint(h);
-      if (!hp) continue;
-      if (Math.abs(hp.x - px0) < PW * 0.48 && Math.abs(hp.z - pz0) < PD * 0.48 && hp.y >= 0.04 && hp.y <= WATER_H + 0.12) {
-        const hv = chronos.handVel.get(hk) || new THREE.Vector3();
-        const spd = hv.length();
-        triggerWaveAndSplash(hp.x, hp.z, Math.max(0.25, Math.min(2.2, spd * 0.85)), spd > 0.55);
-      }
-    }
-
-    if (chronos.frozen || chronos.reversing) return;
-
-    // 2. Scene entities (Voronoi shards, tools, procedural items) splashing & floating
-    for (const ent of APP.entities || []) {
-      if (!ent || !ent.group?.parent || ent === poolEnt) continue;
-      if (ent.category === 'fluid' || ent.category === 'fluid_pool' || ent.category === 'world_fx' || ent.category === 'portal') continue;
-      if (ent.isHeld || ent.heldBy) continue;
-
-      tmpBox.setFromObject(ent.group);
-      if (tmpBox.isEmpty()) continue;
-      tmpBox.getCenter(tmpC);
-
-      const insideXZ = Math.abs(tmpC.x - px0) < PW * 0.46 && Math.abs(tmpC.z - pz0) < PD * 0.46;
-      const submerged = insideXZ && tmpBox.min.y < WATER_H;
-      const wasSub = !!objInWaterPrev.get(ent.id);
-      objInWaterPrev.set(ent.id, submerged);
-
-      if (submerged && !wasSub) {
-        const vy = ent.physics?.vel?.y || -1.2;
-        triggerWaveAndSplash(tmpC.x, tmpC.z, Math.min(2.6, Math.max(0.6, Math.abs(vy) * 0.9)), true);
-      }
-
-      if (submerged && ent.physics?.enabled) {
-        // Real Archimedes buoyancy + fluid drag + pool floor clamp
-        const depth = Math.min(0.25, WATER_H - tmpBox.min.y);
-        ent.physics.vel.y += depth * 28.0 * dt;
-        ent.physics.vel.multiplyScalar(Math.exp(-2.8 * dt));
-        if (ent.group.position.y < 0.05) {
-          ent.group.position.y = 0.05;
-          if (ent.physics.vel.y < 0) ent.physics.vel.y *= -0.1;
-        }
-      }
-    }
-  }
-
-  const histRing = [];
-  const MAX_HIST = 160;
-  let tick = 0;
-
-  const poolSystem = {
-    mesh: poolGroup,
-    hideDuringCubemap: true,
-    isAlive: () => !!(poolGroup.parent && APP.entities.includes(poolEnt)),
-    tryAbsorbSplash(wx, wy, wz, vy) {
-      if (wy > WATER_H + 0.03 || vy >= 0) return false;
-      if (Math.abs(wx - poolGroup.position.x) > PW * 0.48 || Math.abs(wz - poolGroup.position.z) > PD * 0.48) return false;
-      triggerWaveAndSplash(wx, wz, Math.min(0.65, Math.abs(vy) * 0.16), false);
-      return true;
-    },
-    triggerSplashAt(wx, wz, strength) {
-      triggerWaveAndSplash(wx, wz, strength, true);
-    },
-    onFreezeChange(isFrozen) {
-      splashEngine?.onFreezeChange(isFrozen);
-      if (!isFrozen) {
-        for (let k = 0; k < GN * GN; k++) { hVel[k] += hMem[k]; hMem[k] = 0; }
-      }
-    },
-    step(dt, ch) {
-      poolGroup.updateMatrixWorld(true);
-      if (ch.reversing) {
-        if (histRing.length) {
-          const s = histRing.pop();
-          hCur.set(s.h); hVel.set(s.v);
-        }
-      } else {
-        interactObjectsAndHands(dt);
-        if (!ch.frozen) {
-          stepWaveGrid(dt);
-          if ((tick++ & 1) === 0) {
-            histRing.push({ h: hCur.slice(), v: hVel.slice() });
-            if (histRing.length > MAX_HIST) histRing.shift();
-          }
-        }
-      }
-      syncSurfaceGeometry();
-      splashEngine?.step(dt, ch);
-      if (!APP.isAR) ch.refreshEnvironmentCubemap(poolGroup.position.clone().add(new THREE.Vector3(0, WATER_H + 0.15, 0)));
-    },
-    dispose() {
-      surfGeo.dispose(); surfMat.dispose(); wallMat.dispose(); floorMat.dispose(); rimMat.dispose();
-      splashEngine?.dispose();
-    }
-  };
-
-  chronos.systems.add(poolSystem);
-  chronos.pools.add(poolSystem);
-  return { ok: true, id: poolEnt.id, message: 'Spawned Interactive Water Pool! Throw objects in or slap the water for waves & metaball splashes.' };
-})();
+APP.pano6dof?.recenter?.();
 @end
 
-# ----------------------------------------------------------------------
-# 4. Fast Houdini-Style Pyroclastic Explosion (Cloudy Black Smoke, Fire & Smoke Trails)
-# ----------------------------------------------------------------------
-@ability: spawn_volumetric_explosion
-@pin: Real Explosion
-@desc: Spawns a fast single-draw-call turbulent Pyroclastic Explosion with ray-eroded billowing black smoke, fiery blackbody crevices, 22 shrapnel smoke trails, hand vortex wake, freeze & rewind.
-@match: explosion | explode | make explosion | smoke | fire explosion | انفجار | دخان
+@ability: pano_6dof_clear
+@label: Remove 360°
+@desc: Hides/removes the active 360° depth panorama from the scene.
+@match: remove panorama | close panorama | clear panorama | hide panorama | ازالة البانوراما | اخفاء البانوراما
 @code:
-(function () {
-  const THREE = APP.THREE;
-  const chronos = APP.chronos;
-  if (!THREE || !APP.scene || !chronos) return { ok: false, error: 'Chronos not ready.' };
-
-  const MAX_PUFFS = 320;
-  const quadGeo = new THREE.PlaneGeometry(1, 1);
-  const infoArr = new Float32Array(MAX_PUFFS * 4); // age01, temp, soot, seed
-  const infoAttr = new THREE.InstancedBufferAttribute(infoArr, 4);
-  infoAttr.setUsage(THREE.DynamicDrawUsage);
-  quadGeo.setAttribute('aInfo', infoAttr);
-
-  const pyroMat = new THREE.ShaderMaterial({
-    uniforms: {
-      uLightDir: { value: new THREE.Vector3(0.45, 0.85, 0.35).normalize() }
-    },
-    transparent: true,
-    depthWrite: false,
-    vertexShader: [
-      'attribute vec4 aInfo;',
-      'varying vec2 vUv;',
-      'varying vec4 vInfo;',
-      'void main() {',
-      '  vUv = uv;',
-      '  vInfo = aInfo;',
-      '  #ifdef USE_INSTANCING',
-      '    vec3 wc = (modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;',
-      '    float ws = length((modelMatrix * instanceMatrix * vec4(1.0, 0.0, 0.0, 0.0)).xyz);',
-      '  #else',
-      '    vec3 wc = (modelMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;',
-      '    float ws = 1.0;',
-      '  #endif',
-      '  vec3 camR = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);',
-      '  vec3 camU = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);',
-      '  vec3 wp = wc + (camR * position.x + camU * position.y) * ws;',
-      '  gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);',
-      '}'
-    ].join('\n'),
-    fragmentShader: [
-      'uniform vec3 uLightDir;',
-      'varying vec2 vUv;',
-      'varying vec4 vInfo;',
-      'float h3(vec3 p){ p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }',
-      'float n3(vec3 x){ vec3 i = floor(x); vec3 f = fract(x); f = f * f * (3.0 - 2.0 * f);',
-      '  return mix(mix(mix(h3(i), h3(i+vec3(1,0,0)), f.x), mix(h3(i+vec3(0,1,0)), h3(i+vec3(1,1,0)), f.x), f.y),',
-      '             mix(mix(h3(i+vec3(0,0,1)), h3(i+vec3(1,0,1)), f.x), mix(h3(i+vec3(0,1,1)), h3(i+vec3(1,1,1)), f.x), f.y), f.z); }',
-      'float fbm(vec3 p){ float v = 0.0; float a = 0.52; for(int i=0;i<3;i++){ v += a * n3(p); p = p * 2.07 + vec3(1.7, 9.2, 4.3); a *= 0.48; } return v; }',
-      'void main() {',
-      '  float age = vInfo.x; float temp = vInfo.y; float soot = vInfo.z; float seed = vInfo.w;',
-      '  if (age <= 0.001 || age >= 1.0) discard;',
-      '  vec2 p = vUv * 2.0 - 1.0;',
-      '  float r2 = dot(p, p);',
-      '  if (r2 > 1.0) discard;',
-      '  float r = sqrt(r2);',
-      '  vec3 nSph = vec3(p.x, p.y, sqrt(max(0.0, 1.0 - r2)));',
-      '  vec3 q = nSph * 2.5 + vec3(seed * 7.1, -age * 2.1, seed * 3.9);',
-      '  float f0 = fbm(q);',
-      '  float fx = fbm(q + vec3(0.08, 0.0, 0.0));',
-      '  float fy = fbm(q + vec3(0.0, 0.08, 0.0));',
-      '  // Turbulent cauliflower silhouette erosion (never a circle/sphere)',
-      '  float radialFade = 1.0 - smoothstep(0.18, 0.96, r + (f0 - 0.5) * 0.78);',
-      '  float lifeFade = smoothstep(0.0, 0.06, age) * (1.0 - smoothstep(0.68, 1.0, age));',
-      '  float alpha = radialFade * lifeFade * soot;',
-      '  if (alpha < 0.015) discard;',
-      '  vec3 bumpN = normalize(nSph + vec3(f0 - fx, f0 - fy, 0.0) * 3.8);',
-      '  float ndl = clamp(dot(bumpN, uLightDir) * 0.55 + 0.45, 0.0, 1.0);',
-      '  float creviceAO = smoothstep(0.18, 0.86, f0);',
-      '  vec3 smokeDark = vec3(0.018, 0.018, 0.022);',
-      '  vec3 smokeLit = vec3(0.28, 0.26, 0.25);',
-      '  vec3 col = mix(smokeDark, smokeLit, ndl * creviceAO);',
-      '  // Blackbody fire glowing through turbulent crevices inside the black soot',
-      '  float crackFire = temp * (1.0 - creviceAO * 0.55) * (1.0 - r * 0.45);',
-      '  vec3 fireCol = mix(vec3(0.95, 0.16, 0.01), vec3(1.0, 0.72, 0.14), clamp(crackFire * 0.65, 0.0, 1.0));',
-      '  fireCol = mix(fireCol, vec3(1.0, 0.97, 0.85), clamp((crackFire - 1.2) * 0.7, 0.0, 1.0));',
-      '  col += fireCol * clamp(crackFire, 0.0, 2.2);',
-      '  gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.92));',
-      '}'
-    ].join('\n')
-  });
-
-  const puffsMesh = new THREE.InstancedMesh(quadGeo, pyroMat, MAX_PUFFS);
-  puffsMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-  puffsMesh.frustumCulled = false;
-
-  const expGroup = new THREE.Group();
-  expGroup.name = 'Pyroclastic_Turbulent_Explosion';
-  expGroup.add(puffsMesh);
-
-  const flashLight = new THREE.PointLight(0xff7722, 8.0, 11.0);
-  flashLight.position.set(0, 0.4, 0);
-  expGroup.add(flashLight);
-
-  const sp = APP.getSpawnPosition ? APP.getSpawnPosition(1.65, true) : new THREE.Vector3(0, 0, -1.65);
-  expGroup.position.set(sp.x, 0, sp.z);
-  APP.scene.add(expGroup);
-
-  const expEnt = APP.registerEntity(expGroup, {
-    name: 'Pyroclastic Explosion',
-    category: 'world_fx',
-    grabbable: false,
-    physics: { enabled: false }
-  });
-
-  // Puff pool + 22 ballistic shrapnel chunks emitting curving smoke trails!
-  const puffs = Array.from({ length: MAX_PUFFS }, () => ({
-    active: false, pos: new THREE.Vector3(), vel: new THREE.Vector3(), memVel: new THREE.Vector3(),
-    age: 0, maxAge: 1, size: 0.1, grow: 0.1, temp: 0, soot: 0.85, seed: Math.random() * 10
-  }));
-  let nextPuff = 0;
-
-  function emitPuff(pos, vel, size, grow, maxAge, temp, soot) {
-    const p = puffs[nextPuff];
-    nextPuff = (nextPuff + 1) % MAX_PUFFS;
-    p.active = true;
-    p.pos.copy(pos); p.vel.copy(vel); p.memVel.set(0, 0, 0);
-    p.age = 0; p.maxAge = maxAge; p.size = size; p.grow = grow;
-    p.temp = temp; p.soot = soot; p.seed = Math.random() * 20;
-  }
-
-  // Asymmetric multi-plume core detonation (NOT 1 sphere!)
-  for (let i = 0; i < 65; i++) {
-    const lobe = i % 7;
-    const lobeAngle = (lobe / 7) * Math.PI * 2 + 0.3;
-    const lobeDir = new THREE.Vector3(Math.cos(lobeAngle) * 0.75, 0.55 + (lobe % 3) * 0.35, Math.sin(lobeAngle) * 0.75).normalize();
-    const jitter = new THREE.Vector3((Math.random() - 0.5) * 0.8, Math.random() * 0.7, (Math.random() - 0.5) * 0.8);
-    const vel = lobeDir.multiplyScalar(1.2 + Math.random() * 2.2).add(jitter);
-    emitPuff(
-      new THREE.Vector3((Math.random() - 0.5) * 0.25, 0.12 + Math.random() * 0.18, (Math.random() - 0.5) * 0.25),
-      vel, 0.24 + Math.random() * 0.18, 0.38 + Math.random() * 0.35,
-      2.6 + Math.random() * 2.4, 2.2 + Math.random() * 1.4, 0.88
-    );
-  }
-
-  // 22 ballistic hot debris streaks carving long curling smoke trails
-  const shrapnels = Array.from({ length: 22 }, () => {
-    const a = Math.random() * Math.PI * 2;
-    const el = 0.28 + Math.random() * 0.95;
-    const spd = 2.6 + Math.random() * 3.4;
-    return {
-      pos: new THREE.Vector3((Math.random() - 0.5) * 0.12, 0.15, (Math.random() - 0.5) * 0.12),
-      vel: new THREE.Vector3(Math.cos(a) * Math.cos(el) * spd, Math.sin(el) * spd, Math.sin(a) * Math.cos(el) * spd),
-      memVel: new THREE.Vector3(),
-      age: 0, maxAge: 1.4 + Math.random() * 1.0, trailAccum: 0
-    };
-  });
-
-  // Procedural 3D curl velocity helper (creates billowing turbulence & rising vortex caps)
-  function curlAt(x, y, z, t) {
-    const s = 1.65;
-    const a = Math.sin(y * s + t) * Math.cos(z * s - t * 0.7);
-    const b = Math.sin(z * s - t * 0.8) * Math.cos(x * s + t);
-    const c = Math.sin(x * s + t * 0.9) * Math.cos(y * s - t * 0.6);
-    return new THREE.Vector3(b - c, Math.abs(a) * 0.6, c - a).multiplyScalar(0.55);
-  }
-
-  const dummy = new THREE.Object3D();
-  function syncMesh() {
-    for (let i = 0; i < MAX_PUFFS; i++) {
-      const p = puffs[i];
-      if (!p.active || p.age >= p.maxAge) {
-        dummy.position.set(0, -99, 0);
-        dummy.scale.setScalar(0.0001);
-        dummy.updateMatrix();
-        puffsMesh.setMatrixAt(i, dummy.matrix);
-        infoArr[i * 4] = 0;
-        continue;
-      }
-      const age01 = p.age / p.maxAge;
-      const curSize = p.size + p.grow * Math.sqrt(age01);
-      dummy.position.copy(p.pos);
-      dummy.scale.setScalar(curSize);
-      dummy.updateMatrix();
-      puffsMesh.setMatrixAt(i, dummy.matrix);
-
-      infoArr[i * 4] = Math.max(0.002, Math.min(0.999, age01));
-      infoArr[i * 4 + 1] = p.temp * Math.exp(-age01 * 3.8);
-      infoArr[i * 4 + 2] = p.soot;
-      infoArr[i * 4 + 3] = p.seed;
-    }
-    puffsMesh.instanceMatrix.needsUpdate = true;
-    infoAttr.needsUpdate = true;
-  }
-  syncMesh();
-
-  function handleHands(dt, isFrozen) {
-    const inv = expGroup.matrixWorld.clone().invert();
-    const rotInv = new THREE.Matrix3().setFromMatrix4(inv);
-    const lh = new THREE.Vector3(), lhv = new THREE.Vector3();
-
-    for (const [hk, h] of Object.entries(APP.hands || {})) {
-      if (!chronos.isHandInteracting(hk, h)) continue;
-      const hp = chronos.getHandPoint(h);
-      if (!hp) continue;
-      lh.copy(hp).applyMatrix4(inv);
-      const hv = chronos.handVel.get(hk);
-      if (hv) lhv.copy(hv).applyMatrix3(rotInv);
-      else lhv.set(0, 0, 0);
-      const spd = lhv.length();
-
-      let touchedSmoke = false;
-      for (let i = 0; i < MAX_PUFFS; i++) {
-        const p = puffs[i];
-        if (!p.active) continue;
-        const d = p.pos.distanceTo(lh);
-        const reach = p.size * 0.85 + 0.16;
-        if (d < reach) {
-          touchedSmoke = true;
-          const k = (1.0 - d / reach);
-          if (isFrozen) {
-            p.pos.addScaledVector(lhv, dt * 0.45 * k);
-            p.memVel.addScaledVector(lhv, 0.35 * k);
-          } else {
-            p.vel.addScaledVector(lhv, 0.55 * k);
-            // Shed perpendicular swirling vortex eddy around hand
-            const tangent = new THREE.Vector3().subVectors(p.pos, lh).cross(lhv).multiplyScalar(1.4 * k);
-            p.vel.addScaledVector(tangent, dt * 6.0);
-          }
-        }
-      }
-
-      // Shed smoky wispy trail directly from hand when moving through smoke
-      if (touchedSmoke && spd > 0.25 && Math.random() < 0.55) {
-        emitPuff(
-          lh.clone().add(new THREE.Vector3((Math.random()-0.5)*0.06, (Math.random()-0.5)*0.06, (Math.random()-0.5)*0.06)),
-          lhv.clone().multiplyScalar(0.35).add(new THREE.Vector3(0, 0.25, 0)),
-          0.11, 0.22, 1.35, 0.0, 0.65
-        );
-      }
-    }
-  }
-
-  const histRing = [];
-  const MAX_HIST = 170;
-  let elapsedSim = 0, tick = 0;
-
-  const sysHandle = {
-    mesh: expGroup,
-    isAlive: () => !!(expGroup.parent && APP.entities.includes(expEnt)),
-    onFreezeChange(isFrozen) {
-      if (!isFrozen) {
-        for (const p of puffs) { p.vel.add(p.memVel); p.memVel.set(0, 0, 0); }
-        for (const s of shrapnels) { s.vel.add(s.memVel); s.memVel.set(0, 0, 0); }
-      }
-    },
-    step(dt, ch) {
-      expGroup.updateMatrixWorld(true);
-      if (ch.reversing) {
-        if (histRing.length) {
-          const snap = histRing.pop();
-          for (let i = 0; i < MAX_PUFFS; i++) {
-            const spf = snap.p[i];
-            puffs[i].active = spf.a; puffs[i].pos.copy(spf.pos); puffs[i].vel.copy(spf.vel);
-            puffs[i].age = spf.age; puffs[i].temp = spf.t;
-          }
-          for (let i = 0; i < shrapnels.length; i++) {
-            shrapnels[i].pos.copy(snap.s[i].pos); shrapnels[i].vel.copy(snap.s[i].vel); shrapnels[i].age = snap.s[i].age;
-          }
-          flashLight.intensity = snap.fl;
-          syncMesh();
-        }
-        return;
-      }
-
-      if (ch.frozen) {
-        handleHands(dt, true);
-        syncMesh();
-        return;
-      }
-
-      elapsedSim += dt;
-      flashLight.intensity = Math.max(0.2, 8.0 * Math.exp(-elapsedSim * 3.2));
-
-      // Advance shrapnel & emit dense curling smoke trails
-      for (const s of shrapnels) {
-        if (s.age >= s.maxAge) continue;
-        s.age += dt;
-        s.vel.y -= 9.81 * dt * 0.72;
-        s.vel.multiplyScalar(Math.exp(-0.95 * dt));
-        s.pos.addScaledVector(s.vel, dt);
-        if (s.pos.y < 0.04) { s.pos.y = 0.04; s.vel.y *= -0.25; s.vel.x *= 0.6; s.vel.z *= 0.6; }
-
-        s.trailAccum += dt * 28;
-        while (s.trailAccum >= 1) {
-          s.trailAccum -= 1;
-          const heat = Math.max(0, 1.0 - s.age / s.maxAge) * 1.4;
-          emitPuff(
-            s.pos,
-            s.vel.clone().multiplyScalar(0.14).add(new THREE.Vector3((Math.random()-0.5)*0.15, 0.22, (Math.random()-0.5)*0.15)),
-            0.09 + Math.random() * 0.06, 0.26, 2.2 + Math.random() * 0.8, heat, 0.78
-          );
-        }
-      }
-
-      // Advance pyroclastic smoke & buoyancy + curl turbulence
-      for (const p of puffs) {
-        if (!p.active) continue;
-        p.age += dt;
-        if (p.age >= p.maxAge) { p.active = false; continue; }
-        const age01 = p.age / p.maxAge;
-        const buoyancy = Math.max(0.12, (1.0 - age01) * 1.45);
-        p.vel.y += buoyancy * dt;
-        p.vel.addScaledVector(curlAt(p.pos.x, p.pos.y, p.pos.z, elapsedSim * 1.5), dt);
-        p.vel.multiplyScalar(Math.exp(-1.35 * dt));
-        p.pos.addScaledVector(p.vel, dt);
-        if (p.pos.y < p.size * 0.35) {
-          p.pos.y = p.size * 0.35;
-          if (p.vel.y < 0) p.vel.y *= -0.15;
-        }
-      }
-
-      handleHands(dt, false);
-      syncMesh();
-
-      if ((tick++ & 1) === 0) {
-        histRing.push({
-          fl: flashLight.intensity,
-          p: puffs.map((p) => ({ a: p.active, pos: p.pos.clone(), vel: p.vel.clone(), age: p.age, t: p.temp })),
-          s: shrapnels.map((s) => ({ pos: s.pos.clone(), vel: s.vel.clone(), age: s.age }))
-        });
-        if (histRing.length > MAX_HIST) histRing.shift();
-      }
-    },
-    dispose() { quadGeo.dispose(); pyroMat.dispose(); }
-  };
-
-  chronos.systems.add(sysHandle);
-  return { ok: true, id: expEnt.id, message: 'Detonated fast Pyroclastic Explosion with black smoke, fire crevices & 22 smoke trails!' };
-})();
-@end
-
-# ----------------------------------------------------------------------
-# 5. Fresnel-Refractive Raindrops + Fluid Touch Spreading
-# ----------------------------------------------------------------------
-@ability: spawn_rain_sim
-@pin: Real Rain
-@desc: Spawns realistic ~6mm Fresnel-refractive raindrops that reflect the environment and burst into fluid tangential splash/spreading on hand touch.
-@match: make it rain | rain | raindrops | مطر | قطرات المطر
-@code:
-(function () {
-  const THREE = APP.THREE;
-  const chronos = APP.chronos;
-  if (!THREE || !APP.scene || !chronos) return { ok: false, error: 'Chronos not ready.' };
-
-  // Compact realistic ~6mm aerodynamic teardrop (neither sphere nor line)
-  const dropGeo = new THREE.SphereGeometry(0.0055, 10, 8);
-  const pA = dropGeo.attributes.position;
-  for (let i = 0; i < pA.count; i++) {
-    let x = pA.getX(i), y = pA.getY(i), z = pA.getZ(i);
-    const ny = y / 0.0055;
-    if (ny > 0) { const pinch = 1.0 - ny * 0.65; x *= pinch; z *= pinch; y *= 1.55; }
-    else { x *= 1.15; z *= 1.15; y *= 0.72; }
-    pA.setXYZ(i, x, y, z);
-  }
-  dropGeo.computeVertexNormals();
-
-  // Real Schlick Fresnel + Environment Reflection & Refraction Shader (NO cartoon blue tint)
-  const dropMat = new THREE.ShaderMaterial({
-    uniforms: {
-      uEnvMap: { value: APP.cubeRenderTarget?.texture || APP.roomEnvTexture || null }
-    },
-    transparent: true,
-    depthWrite: false,
-    vertexShader: [
-      'varying vec3 vWN; varying vec3 vViewDir;',
-      'void main() {',
-      '  #ifdef USE_INSTANCING',
-      '    mat4 m = modelMatrix * instanceMatrix;',
-      '  #else',
-      '    mat4 m = modelMatrix;',
-      '  #endif',
-      '  vec4 wp = m * vec4(position, 1.0);',
-      '  vWN = normalize(mat3(m) * normal);',
-      '  vViewDir = normalize(cameraPosition - wp.xyz);',
-      '  gl_Position = projectionMatrix * viewMatrix * wp;',
-      '}'
-    ].join('\n'),
-    fragmentShader: [
-      'uniform samplerCube uEnvMap;',
-      'varying vec3 vWN; varying vec3 vViewDir;',
-      'vec3 skyFallback(vec3 d) {',
-      '  float h = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);',
-      '  return mix(vec3(0.12, 0.16, 0.22), vec3(0.65, 0.80, 0.96), pow(h, 1.4));',
-      '}',
-      'void main() {',
-      '  vec3 N = normalize(vWN);',
-      '  vec3 V = normalize(vViewDir);',
-      '  float ndv = clamp(dot(N, V), 0.0, 1.0);',
-      '  float fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 4.0);',
-      '  vec3 R = reflect(-V, N);',
-      '  vec3 T = refract(-V, N, 1.0 / 1.333);',
-      '  vec3 reflCol = textureCube(uEnvMap, R).rgb + skyFallback(R) * 0.35;',
-      '  vec3 refrCol = textureCube(uEnvMap, T).rgb + skyFallback(T) * 0.25;',
-      '  vec3 lightDir = normalize(vec3(0.45, 0.88, 0.35));',
-      '  vec3 H = normalize(lightDir + V);',
-      '  float spec = pow(max(dot(N, H), 0.0), 120.0) * 1.8;',
-      '  vec3 col = mix(refrCol, reflCol, fresnel) + vec3(spec);',
-      '  float alpha = clamp(0.18 + fresnel * 0.78 + spec * 0.5, 0.18, 0.96);',
-      '  gl_FragColor = vec4(col, alpha);',
-      '}'
-    ].join('\n')
-  });
-
-  // Main falling drops + fine fluid micro-droplets spawned when drops hit hand
-  const MAX_DROPS = 320, MAX_MICRO = 240;
-  const TOTAL = MAX_DROPS + MAX_MICRO;
-  const dropsMesh = new THREE.InstancedMesh(dropGeo, dropMat, TOTAL);
-  dropsMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-  dropsMesh.frustumCulled = false;
-
-  const rainGroup = new THREE.Group();
-  rainGroup.name = 'Reflective_Fluid_Rain';
-  rainGroup.add(dropsMesh);
-
-  const sp = APP.getSpawnPosition ? APP.getSpawnPosition(1.1, true) : new THREE.Vector3(0, 0, -1.1);
-  rainGroup.position.set(sp.x, 0, sp.z);
-  APP.scene.add(rainGroup);
-
-  const rainEnt = APP.registerEntity(rainGroup, {
-    name: 'Reflective Rain',
-    category: 'fluid',
-    grabbable: false,
-    physics: { enabled: false }
-  });
-
-  const px = new Float32Array(TOTAL), py = new Float32Array(TOTAL), pz = new Float32Array(TOTAL);
-  const vx = new Float32Array(TOTAL), vy = new Float32Array(TOTAL), vz = new Float32Array(TOTAL);
-  const sc = new Float32Array(TOTAL), life = new Float32Array(TOTAL);
-  const mvx = new Float32Array(TOTAL), mvy = new Float32Array(TOTAL), mvz = new Float32Array(TOTAL);
-  const touchLock = new Float32Array(TOTAL);
-
-  function resetDrop(i, initial) {
-    px[i] = (Math.random() - 0.5) * 1.7;
-    pz[i] = (Math.random() - 0.5) * 1.7;
-    py[i] = initial ? (0.12 + Math.random() * 2.2) : (2.25 + Math.random() * 0.45);
-    vx[i] = (Math.random() - 0.5) * 0.08;
-    vy[i] = -2.3 - Math.random() * 1.0;
-    vz[i] = (Math.random() - 0.5) * 0.08;
-    sc[i] = 0.78 + Math.random() * 0.45;
-    life[i] = 99;
-    mvx[i] = mvy[i] = mvz[i] = 0;
-    touchLock[i] = 0;
-  }
-  for (let i = 0; i < MAX_DROPS; i++) resetDrop(i, true);
-  for (let i = MAX_DROPS; i < TOTAL; i++) { life[i] = 0; py[i] = -99; }
-
-  let microCursor = MAX_DROPS;
-  function spawnFluidSpread(lx, ly, lz, nx, ny, nz, hv) {
-    // Spread 8 tiny fluid micro-droplets tangentially over hand surface
-    const ref = Math.abs(ny) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
-    const t1 = new THREE.Vector3().crossVectors(ref, new THREE.Vector3(nx, ny, nz)).normalize();
-    const t2 = new THREE.Vector3().crossVectors(new THREE.Vector3(nx, ny, nz), t1).normalize();
-
-    for (let k = 0; k < 8; k++) {
-      const idx = microCursor;
-      microCursor = MAX_DROPS + ((microCursor - MAX_DROPS + 1) % MAX_MICRO);
-      const ang = (k / 8) * Math.PI * 2 + Math.random() * 0.5;
-      const spd = 0.35 + Math.random() * 0.55;
-      const tx = t1.x * Math.cos(ang) + t2.x * Math.sin(ang);
-      const ty = t1.y * Math.cos(ang) + t2.y * Math.sin(ang);
-      const tz = t1.z * Math.cos(ang) + t2.z * Math.sin(ang);
-
-      px[idx] = lx + tx * 0.015; py[idx] = ly + ty * 0.015; pz[idx] = lz + tz * 0.015;
-      vx[idx] = tx * spd + hv.x * 0.65;
-      vy[idx] = ty * spd + hv.y * 0.65 + 0.12;
-      vz[idx] = tz * spd + hv.z * 0.65;
-      sc[idx] = 0.38 + Math.random() * 0.25;
-      life[idx] = 0.65 + Math.random() * 0.35;
-      mvx[idx] = mvy[idx] = mvz[idx] = 0;
-    }
-  }
-
-  // Ground ripple rings
-  const RIPPLE_N = 22;
-  const rippleGeo = new THREE.RingGeometry(0.012, 0.017, 20);
-  rippleGeo.rotateX(-Math.PI / 2);
-  const ripples = [];
-  for (let r = 0; r < RIPPLE_N; r++) {
-    const rm = new THREE.Mesh(rippleGeo, new THREE.MeshBasicMaterial({ color: 0xe0f2fe, transparent: true, opacity: 0, side: THREE.DoubleSide }));
-    rm.position.y = 0.005;
-    rainGroup.add(rm);
-    ripples.push({ mesh: rm, age: 99, maxAge: 0.42 });
-  }
-  let nextRip = 0;
-  function triggerRipple(lx, lz) {
-    const rp = ripples[nextRip]; nextRip = (nextRip + 1) % RIPPLE_N;
-    rp.mesh.position.set(lx, 0.006, lz); rp.mesh.scale.setScalar(1); rp.age = 0;
-  }
-
-  const histRing = [], MAX_HIST = 170;
-  let tick = 0;
-  const dummy = new THREE.Object3D(), upVec = new THREE.Vector3(0, 1, 0), dirVec = new THREE.Vector3();
-
-  function syncInstances() {
-    for (let i = 0; i < TOTAL; i++) {
-      if (i >= MAX_DROPS && life[i] <= 0) {
-        dummy.position.set(0, -99, 0); dummy.scale.setScalar(0.0001);
-        dummy.updateMatrix(); dropsMesh.setMatrixAt(i, dummy.matrix);
-        continue;
-      }
-      dummy.position.set(px[i], py[i], pz[i]);
-      dirVec.set(-vx[i], -vy[i], -vz[i]);
-      const spd = dirVec.length();
-      if (spd > 0.05) { dirVec.divideScalar(spd); dummy.quaternion.setFromUnitVectors(upVec, dirVec); }
-      else dummy.quaternion.identity();
-      dummy.scale.set(sc[i], sc[i] * (1.0 + Math.min(0.65, spd * 0.16)), sc[i]);
-      dummy.updateMatrix();
-      dropsMesh.setMatrixAt(i, dummy.matrix);
-    }
-    dropsMesh.instanceMatrix.needsUpdate = true;
-  }
-
-  function handleHands(isFrozen) {
-    const ox = rainGroup.position.x, oz = rainGroup.position.z;
-    for (const [hk, h] of Object.entries(APP.hands || {})) {
-      if (!chronos.isHandInteracting(hk, h)) continue;
-      const hp = chronos.getHandPoint(h);
-      if (!hp) continue;
-      const hv = chronos.handVel.get(hk) || new THREE.Vector3();
-      const lhx = hp.x - ox, lhy = hp.y, lhz = hp.z - oz;
-      const R = 0.088, R2 = R * R;
-
-      for (let i = 0; i < MAX_DROPS; i++) {
-        if (touchLock[i] > 0) continue;
-        const dx = px[i] - lhx, dy = py[i] - lhy, dz = pz[i] - lhz;
-        const d2 = dx * dx + dy * dy + dz * dz;
-        if (d2 < R2) {
-          const d = Math.sqrt(Math.max(1e-7, d2));
-          const nx = dx / d, ny = dy / d, nz = dz / d;
-          const cx = lhx + nx * R, cy = lhy + ny * R, cz = lhz + nz * R;
-          if (isFrozen) {
-            px[i] = cx; py[i] = cy; pz[i] = cz;
-            mvx[i] += hv.x * 0.8 + nx * 0.45;
-            mvy[i] += hv.y * 0.8 + ny * 0.45;
-            mvz[i] += hv.z * 0.8 + nz * 0.45;
-            touchLock[i] = 0.25;
-          } else {
-            spawnFluidSpread(cx, cy, cz, nx, ny, nz, hv);
-            resetDrop(i, false);
-          }
-        }
-      }
-    }
-  }
-
-  const sysHandle = {
-    mesh: rainGroup,
-    hideDuringCubemap: true,
-    isAlive: () => !!(rainGroup.parent && APP.entities.includes(rainEnt)),
-    onFreezeChange(isFrozen) {
-      if (!isFrozen) {
-        for (let i = 0; i < TOTAL; i++) {
-          vx[i] += mvx[i]; vy[i] += mvy[i]; vz[i] += mvz[i];
-          mvx[i] = mvy[i] = mvz[i] = 0;
-        }
-      }
-    },
-    step(dt, ch) {
-      rainGroup.updateMatrixWorld(true);
-      if (APP.cubeRenderTarget?.texture) dropMat.uniforms.uEnvMap.value = APP.cubeRenderTarget.texture;
-
-      if (ch.reversing) {
-        if (histRing.length) {
-          const s = histRing.pop();
-          px.set(s.px); py.set(s.py); pz.set(s.pz);
-          vx.set(s.vx); vy.set(s.vy); vz.set(s.vz);
-          sc.set(s.sc); life.set(s.lf);
-        }
-      } else if (ch.frozen) {
-        handleHands(true);
-      } else {
-        handleHands(false);
-        const ox = rainGroup.position.x, oz = rainGroup.position.z;
-        for (let i = 0; i < TOTAL; i++) {
-          if (touchLock[i] > 0) touchLock[i] -= dt;
-          if (i >= MAX_DROPS) {
-            if (life[i] <= 0) continue;
-            life[i] -= dt;
-            vy[i] -= 9.81 * dt;
-            px[i] += vx[i] * dt; py[i] += vy[i] * dt; pz[i] += vz[i] * dt;
-            if (py[i] <= 0.008) life[i] = 0;
-          } else {
-            vy[i] -= 9.81 * dt * 0.65;
-            px[i] += vx[i] * dt; py[i] += vy[i] * dt; pz[i] += vz[i] * dt;
-            // Check pool hits
-            for (const pool of chronos.pools) {
-              if (pool.tryAbsorbSplash(ox + px[i], py[i], oz + pz[i], vy[i])) {
-                resetDrop(i, false);
-                break;
-              }
-            }
-            if (py[i] <= 0.008) {
-              triggerRipple(px[i], pz[i]);
-              resetDrop(i, false);
-            }
-          }
-        }
-        for (const rp of ripples) {
-          if (rp.age < rp.maxAge) {
-            rp.age += dt;
-            const k = rp.age / rp.maxAge;
-            rp.mesh.scale.setScalar(1.0 + k * 4.8);
-            rp.mesh.material.opacity = (1.0 - k) * 0.4;
-          } else rp.mesh.material.opacity = 0;
-        }
-        if ((tick++ & 1) === 0) {
-          histRing.push({ px: px.slice(), py: py.slice(), pz: pz.slice(), vx: vx.slice(), vy: vy.slice(), vz: vz.slice(), sc: sc.slice(), lf: life.slice() });
-          if (histRing.length > MAX_HIST) histRing.shift();
-        }
-      }
-      syncInstances();
-      if (!APP.isAR) ch.refreshEnvironmentCubemap(rainGroup.position.clone().add(new THREE.Vector3(0, 1.0, 0)));
-    },
-    dispose() { dropGeo.dispose(); dropMat.dispose(); rippleGeo.dispose(); ripples.forEach((r) => r.mesh.material.dispose()); }
-  };
-
-  chronos.systems.add(sysHandle);
-  return { ok: true, id: rainEnt.id, message: 'Spawned Fresnel-reflective raindrops! Touch a drop to burst & spread like liquid.' };
-})();
-@end
-
-# ----------------------------------------------------------------------
-# 6. 48-Cell Clustered Voronoi Fracture + Multi-Vertex Rigid-Body Collisions + Rubble & Dust
-# ----------------------------------------------------------------------
-@ability: spawn_voronoi_breakable
-@pin: Voronoi Break
-@desc: Spawns a 48-cell breakable stone slab with clustered tiny impact chips, multi-vertex floor/shard/wall rigid-body collisions, 120 bouncing pebbles, billowing crack dust, freeze & rewind.
-@match: voronoi | breakable | break block | fracture | shatter | تكسير | فورونوي
-@code:
-(function () {
-  const THREE = APP.THREE;
-  const chronos = APP.chronos;
-  if (!THREE || !APP.scene || !chronos) return { ok: false, error: 'Chronos not ready.' };
-
-  function makeRockTex(baseHex, speckleHex) {
-    const c = document.createElement('canvas'); c.width = 256; c.height = 256;
-    const ctx = c.getContext('2d');
-    ctx.fillStyle = baseHex; ctx.fillRect(0, 0, 256, 256);
-    for (let i = 0; i < 2000; i++) {
-      ctx.fillStyle = i % 2 ? 'rgba(0,0,0,0.18)' : speckleHex;
-      ctx.fillRect(Math.random() * 256, Math.random() * 256, 1 + Math.random() * 2.5, 1 + Math.random() * 2.5);
-    }
-    const t = new THREE.CanvasTexture(c);
-    t.colorSpace = THREE.SRGBColorSpace;
-    return t;
-  }
-
-  const outerTex = makeRockTex('#64748b', 'rgba(226,232,240,0.14)');
-  const innerTex = makeRockTex('#334155', 'rgba(15,23,42,0.40)');
-  const outerMat = new THREE.MeshStandardMaterial({ map: outerTex, roughness: 0.76, metalness: 0.08 });
-  const innerMat = new THREE.MeshStandardMaterial({ map: innerTex, roughness: 0.94, metalness: 0.02 });
-
-  const W = 0.80, H = 0.74, D = 0.14;
-  const BASE_CENTER_Y = 0.82;
-
-  function createBoxPolyhedron(w, h, d) {
-    const hx = w * 0.5, hy = h * 0.5, hz = d * 0.5;
-    const v = [
-      new THREE.Vector3(-hx,-hy,-hz), new THREE.Vector3( hx,-hy,-hz),
-      new THREE.Vector3( hx, hy,-hz), new THREE.Vector3(-hx, hy,-hz),
-      new THREE.Vector3(-hx,-hy, hz), new THREE.Vector3( hx,-hy, hz),
-      new THREE.Vector3( hx, hy, hz), new THREE.Vector3(-hx, hy, hz)
-    ];
-    return [
-      { normal: new THREE.Vector3( 0, 0, 1), pts: [v[4].clone(), v[5].clone(), v[6].clone(), v[7].clone()], isInner: false },
-      { normal: new THREE.Vector3( 0, 0,-1), pts: [v[1].clone(), v[0].clone(), v[3].clone(), v[2].clone()], isInner: false },
-      { normal: new THREE.Vector3( 1, 0, 0), pts: [v[1].clone(), v[2].clone(), v[6].clone(), v[5].clone()], isInner: false },
-      { normal: new THREE.Vector3(-1, 0, 0), pts: [v[0].clone(), v[4].clone(), v[7].clone(), v[3].clone()], isInner: false },
-      { normal: new THREE.Vector3( 0, 1, 0), pts: [v[3].clone(), v[7].clone(), v[6].clone(), v[2].clone()], isInner: false },
-      { normal: new THREE.Vector3( 0,-1, 0), pts: [v[0].clone(), v[1].clone(), v[5].clone(), v[4].clone()], isInner: false }
-    ];
-  }
-
-  function clipPolyhedronByPlane(faces, planePt, planeN) {
-    const EPS = 1e-5;
-    const nextFaces = [], capVerts = [];
-    for (const f of faces) {
-      const pts = f.pts;
-      if (pts.length < 3) continue;
-      const dists = pts.map((p) => p.clone().sub(planePt).dot(planeN));
-      const outPts = [];
-      for (let i = 0; i < pts.length; i++) {
-        const a = pts[i], b = pts[(i + 1) % pts.length];
-        const da = dists[i], db = dists[(i + 1) % pts.length];
-        const inA = da <= EPS, inB = db <= EPS;
-        if (inA) outPts.push(a.clone());
-        if (inA !== inB) {
-          const inter = a.clone().lerp(b, da / (da - db));
-          outPts.push(inter); capVerts.push(inter.clone());
-        }
-      }
-      if (outPts.length >= 3) nextFaces.push({ normal: f.normal.clone(), pts: outPts, isInner: f.isInner });
-    }
-    const uniq = [];
-    for (const p of capVerts) if (!uniq.some((u) => u.distanceToSquared(p) < 1e-8)) uniq.push(p);
-    if (uniq.length >= 3) {
-      const cent = new THREE.Vector3();
-      uniq.forEach((p) => cent.add(p));
-      cent.divideScalar(uniq.length);
-      const ref = Math.abs(planeN.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
-      const uAx = new THREE.Vector3().crossVectors(ref, planeN).normalize();
-      const vAx = new THREE.Vector3().crossVectors(planeN, uAx).normalize();
-      uniq.sort((a, b) => {
-        const da = a.clone().sub(cent), db = b.clone().sub(cent);
-        return Math.atan2(da.dot(vAx), da.dot(uAx)) - Math.atan2(db.dot(vAx), db.dot(uAx));
-      });
-      if (uniq[1].clone().sub(uniq[0]).cross(uniq[2].clone().sub(uniq[0])).dot(planeN) < 0) uniq.reverse();
-      nextFaces.push({ normal: planeN.clone(), pts: uniq, isInner: true });
-    }
-    return nextFaces;
-  }
-
-  function polyhedronToShardGeo(faces, seedCenter) {
-    const pos = [], norm = [], uvs = [], outerIdx = [], innerIdx = [];
-    const samplePts = [];
-    let vBase = 0, count = 0;
-    const cent = new THREE.Vector3();
-    faces.forEach((f) => f.pts.forEach((p) => { cent.add(p); count++; }));
-    if (count > 0) cent.divideScalar(count); else cent.copy(seedCenter);
-
-    for (const f of faces) {
-      if (f.pts.length < 3) continue;
-      const ref = Math.abs(f.normal.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
-      const uAx = new THREE.Vector3().crossVectors(ref, f.normal).normalize();
-      const vAx = new THREE.Vector3().crossVectors(f.normal, uAx).normalize();
-      for (const p of f.pts) {
-        const lp = new THREE.Vector3(p.x - cent.x, p.y - cent.y, p.z - cent.z);
-        pos.push(lp.x, lp.y, lp.z);
-        norm.push(f.normal.x, f.normal.y, f.normal.z);
-        uvs.push(p.dot(uAx) * 1.4 + 0.5, p.dot(vAx) * 1.4 + 0.5);
-        if (samplePts.length < 12 && !samplePts.some((s) => s.distanceToSquared(lp) < 0.0004)) {
-          samplePts.push(lp);
-        }
-      }
-      const targetArr = f.isInner ? innerIdx : outerIdx;
-      for (let i = 1; i < f.pts.length - 1; i++) targetArr.push(vBase, vBase + i, vBase + i + 1);
-      vBase += f.pts.length;
-    }
-
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-    geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
-    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-    geo.setIndex([...outerIdx, ...innerIdx]);
-    if (outerIdx.length > 0) geo.addGroup(0, outerIdx.length, 0);
-    if (innerIdx.length > 0) geo.addGroup(outerIdx.length, innerIdx.length, 1);
-    geo.computeBoundingSphere();
-    return { geo, center: cent, samplePts };
-  }
-
-  const rootGroup = new THREE.Group();
-  rootGroup.name = 'Voronoi_Breakable_Slab';
-  const sp = APP.getSpawnPosition ? APP.getSpawnPosition(1.05, true) : new THREE.Vector3(0, 0, -1.05);
-  rootGroup.position.set(sp.x, BASE_CENTER_Y, sp.z);
-  const hp = APP.headPos || new THREE.Vector3(0, 1.5, 0);
-  rootGroup.lookAt(hp.x, BASE_CENTER_Y, hp.z);
-  APP.scene.add(rootGroup);
-
-  const intactMesh = new THREE.Mesh(new THREE.BoxGeometry(W, H, D), outerMat);
-  intactMesh.castShadow = true; intactMesh.receiveShadow = true;
-  rootGroup.add(intactMesh);
-
-  // 1. Bouncing solid micro-rubble pebbles (InstancedMesh)
-  const MAX_PEBBLES = 120;
-  const pebGeo = new THREE.DodecahedronGeometry(0.009, 0);
-  const pebMesh = new THREE.InstancedMesh(pebGeo, innerMat, MAX_PEBBLES);
-  pebMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-  pebMesh.frustumCulled = false;
-  APP.scene.add(pebMesh);
-  const pebbles = Array.from({ length: MAX_PEBBLES }, () => ({
-    active: false, pos: new THREE.Vector3(0, -99, 0), vel: new THREE.Vector3(),
-    rot: new THREE.Euler(), scale: 1, life: 0
-  }));
-  let nextPeb = 0;
-
-  // 2. Billowing concrete dust puffs (FBM soft quads)
-  const MAX_DUST = 56;
-  const dustGeo = new THREE.PlaneGeometry(1, 1);
-  const dustInfo = new Float32Array(MAX_DUST * 2); // alpha, seed
-  const dustInfoAttr = new THREE.InstancedBufferAttribute(dustInfo, 2);
-  dustInfoAttr.setUsage(THREE.DynamicDrawUsage);
-  dustGeo.setAttribute('aDust', dustInfoAttr);
-
-  const dustMat = new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false,
-    vertexShader: [
-      'attribute vec2 aDust; varying vec2 vUv; varying vec2 vDust;',
-      'void main() {',
-      '  vUv = uv; vDust = aDust;',
-      '  #ifdef USE_INSTANCING',
-      '    vec3 wc = (modelMatrix * instanceMatrix * vec4(0,0,0,1)).xyz;',
-      '    float ws = length((modelMatrix * instanceMatrix * vec4(1,0,0,0)).xyz);',
-      '  #else',
-      '    vec3 wc = (modelMatrix * vec4(0,0,0,1)).xyz; float ws = 1.0;',
-      '  #endif',
-      '  vec3 cr = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);',
-      '  vec3 cu = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);',
-      '  gl_Position = projectionMatrix * viewMatrix * vec4(wc + (cr*position.x + cu*position.y)*ws, 1.0);',
-      '}'
-    ].join('\n'),
-    fragmentShader: [
-      'varying vec2 vUv; varying vec2 vDust;',
-      'float h(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }',
-      'float n(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f); return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x),f.y); }',
-      'void main() {',
-      '  float a = vDust.x; if (a <= 0.005) discard;',
-      '  vec2 p = vUv * 2.0 - 1.0; float r = length(p); if (r > 1.0) discard;',
-      '  float w = n(p * 3.0 + vDust.y) * 0.65 + n(p * 6.0 - vDust.y) * 0.35;',
-      '  float mask = smoothstep(0.95, 0.15, r + (w - 0.5) * 0.65);',
-      '  gl_FragColor = vec4(vec3(0.76, 0.78, 0.80), mask * a);',
-      '}'
-    ].join('\n')
-  });
-
-  const dustMesh = new THREE.InstancedMesh(dustGeo, dustMat, MAX_DUST);
-  dustMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-  dustMesh.frustumCulled = false;
-  APP.scene.add(dustMesh);
-  const dustPuffs = Array.from({ length: MAX_DUST }, () => ({
-    active: false, pos: new THREE.Vector3(), vel: new THREE.Vector3(), age: 0, maxAge: 1, size: 0.1, seed: Math.random() * 10
-  }));
-  let nextDust = 0;
-
-  function emitDebrisAndDust(worldPt, dir, pebbleCount = 8, dustCount = 4) {
-    for (let k = 0; k < pebbleCount; k++) {
-      const p = pebbles[nextPeb]; nextPeb = (nextPeb + 1) % MAX_PEBBLES;
-      p.active = true;
-      p.pos.copy(worldPt).add(new THREE.Vector3((Math.random()-0.5)*0.08, (Math.random()-0.5)*0.08, (Math.random()-0.5)*0.08));
-      p.vel.set(dir.x * 0.9 + (Math.random()-0.5)*1.4, dir.y * 0.6 + Math.random()*0.9, dir.z * 0.9 + (Math.random()-0.5)*1.4);
-      p.rot.set(Math.random()*6, Math.random()*6, Math.random()*6);
-      p.scale = 0.55 + Math.random() * 1.1;
-      p.life = 5.5;
-    }
-    for (let k = 0; k < dustCount; k++) {
-      const d = dustPuffs[nextDust]; nextDust = (nextDust + 1) % MAX_DUST;
-      d.active = true;
-      d.pos.copy(worldPt).add(new THREE.Vector3((Math.random()-0.5)*0.07, (Math.random()-0.5)*0.07, (Math.random()-0.5)*0.07));
-      d.vel.set(dir.x * 0.28 + (Math.random()-0.5)*0.45, 0.14 + Math.random()*0.25, dir.z * 0.28 + (Math.random()-0.5)*0.45);
-      d.age = 0; d.maxAge = 1.6 + Math.random() * 1.0; d.size = 0.12 + Math.random() * 0.14;
-    }
-  }
-
-  let fractured = false;
-  const shards = [];
-  const histRing = [], MAX_HIST = 200;
-  let intactHitCooldown = 0;
-
-  function performVoronoiFracture(hitWorld, impactVelWorld) {
-    if (fractured) return;
-    fractured = true;
-    rootGroup.updateMatrixWorld(true);
-    const invM = rootGroup.matrixWorld.clone().invert();
-    const hitLocal = hitWorld.clone().applyMatrix4(invM);
-    hitLocal.x = THREE.MathUtils.clamp(hitLocal.x, -W * 0.45, W * 0.45);
-    hitLocal.y = THREE.MathUtils.clamp(hitLocal.y, -H * 0.45, H * 0.45);
-    hitLocal.z = THREE.MathUtils.clamp(hitLocal.z, -D * 0.45, D * 0.45);
-
-    // 48 varied Voronoi seeds: 30 small clustered chips at hit point + 18 medium/large structural pieces
-    const seeds = [];
-    for (let i = 0; i < 30; i++) {
-      const r = 0.015 + Math.pow(Math.random(), 1.3) * 0.19;
-      const th = Math.random() * Math.PI * 2;
-      seeds.push(new THREE.Vector3(
-        THREE.MathUtils.clamp(hitLocal.x + Math.cos(th) * r, -W * 0.48, W * 0.48),
-        THREE.MathUtils.clamp(hitLocal.y + Math.sin(th) * r, -H * 0.48, H * 0.48),
-        (Math.random() - 0.5) * D * 0.85
-      ));
-    }
-    for (let i = 0; i < 18; i++) {
-      seeds.push(new THREE.Vector3(
-        (Math.random() - 0.5) * W * 0.94,
-        (Math.random() - 0.5) * H * 0.94,
-        (Math.random() - 0.5) * D * 0.80
-      ));
-    }
-
-    intactMesh.visible = false;
-    const baseFaces = createBoxPolyhedron(W, H, D);
-    const impDir = impactVelWorld.clone();
-    const impSpd = Math.min(4.2, Math.max(0.75, impDir.length()));
-    if (impDir.lengthSq() > 1e-4) impDir.normalize(); else impDir.set(0, 0, -1);
-
-    for (let i = 0; i < seeds.length; i++) {
-      let poly = baseFaces.map((f) => ({ normal: f.normal.clone(), pts: f.pts.map((p) => p.clone()), isInner: f.isInner }));
-      for (let j = 0; j < seeds.length; j++) {
-        if (i === j) continue;
-        const planeN = seeds[j].clone().sub(seeds[i]);
-        const dist = planeN.length();
-        if (dist < 1e-5) continue;
-        planeN.divideScalar(dist);
-        const mid = seeds[i].clone().add(seeds[j]).multiplyScalar(0.5);
-        poly = clipPolyhedronByPlane(poly, mid, planeN);
-        if (!poly.length) break;
-      }
-      if (poly.length < 4) continue;
-
-      const { geo, center, samplePts } = polyhedronToShardGeo(poly, seeds[i]);
-      const shardMesh = new THREE.Mesh(geo, [outerMat, innerMat]);
-      shardMesh.castShadow = true; shardMesh.receiveShadow = true;
-
-      const sg = new THREE.Group();
-      sg.name = 'Voronoi_Shard_' + (shards.length + 1);
-      sg.add(shardMesh);
-      const worldCenter = center.clone().applyMatrix4(rootGroup.matrixWorld);
-      sg.position.copy(worldCenter);
-      sg.quaternion.copy(rootGroup.quaternion);
-      APP.scene.add(sg);
-
-      const sEnt = APP.registerEntity(sg, {
-        name: 'Broken Shard ' + (shards.length + 1),
-        category: 'voronoi_shard',
-        grabbable: true,
-        holdable: false,
-        physics: { gravity: false, enabled: false }
-      });
-
-      const distToHit = center.distanceTo(hitLocal);
-      const isBrokenLoose = distToHit < 0.25;
-      const rad = geo.boundingSphere ? geo.boundingSphere.radius : 0.05;
-      const falloff = Math.max(0, 1.0 - distToHit / 0.27);
-
-      const vel = new THREE.Vector3();
-      const angVel = new THREE.Vector3();
-      if (isBrokenLoose) {
-        vel.copy(impDir).multiplyScalar(impSpd * (0.22 + falloff * 0.58));
-        angVel.set((Math.random() - 0.5) * 4.5, (Math.random() - 0.5) * 4.5, (Math.random() - 0.5) * 4.5);
-      }
-
-      shards.push({
-        ent: sEnt, mesh: sg, vel, angVel,
-        memVel: new THREE.Vector3(), memAngVel: new THREE.Vector3(),
-        bonded: !isBrokenLoose, radius: Math.max(0.024, rad * 0.72),
-        samplePts, prevGrabPos: sg.position.clone()
-      });
-    }
-
-    emitDebrisAndDust(hitWorld, impDir, 70, 28);
-    APP.removeEntity?.(intactEnt, false);
-  }
-
-  const intactEnt = APP.registerEntity(rootGroup, {
-    name: 'Breakable Voronoi Slab', category: 'voronoi', grabbable: false, physics: { gravity: false, enabled: false }
-  });
-
-  intactMesh.userData.onPoke = function (hit) {
-    const pt = hit?.point || rootGroup.position.clone();
-    const hf = APP.headFwd ? APP.headFwd.clone() : new THREE.Vector3(0, 0, -1);
-    performVoronoiFracture(pt, hf.multiplyScalar(1.6));
-  };
-  APP.pokeTargets?.add(intactMesh);
-
-  function checkHandImpact(dt, isFrozen) {
-    if (!fractured) {
-      if (intactHitCooldown > 0) { intactHitCooldown -= dt; return; }
-      const box = new THREE.Box3().setFromObject(intactMesh).expandByScalar(0.055);
-      for (const [hk, h] of Object.entries(APP.hands || {})) {
-        if (!chronos.isHandInteracting(hk, h)) continue;
-        const hp = chronos.getHandPoint(h);
-        if (!hp || !box.containsPoint(hp)) continue;
-        const hv = chronos.handVel.get(hk) || new THREE.Vector3(0, 0, -1);
-        if (hv.length() > 0.35 || h.trigger || h.pinching) {
-          performVoronoiFracture(hp, hv.length() > 0.2 ? hv : new THREE.Vector3(0, 0, -1.4));
-          break;
-        }
-      }
-      return;
-    }
-
-    for (const s of shards) {
-      if (s.ent.isHeld || s.ent.heldBy) {
-        if (isFrozen) {
-          const dv = s.mesh.position.clone().sub(s.prevGrabPos).divideScalar(Math.max(0.008, dt));
-          s.memVel.lerp(dv, 0.45);
-          s.memAngVel.set((Math.random()-0.5)*2, (Math.random()-0.5)*2, (Math.random()-0.5)*2);
-        }
-        s.prevGrabPos.copy(s.mesh.position);
-        s.bonded = false;
-        continue;
-      }
-      s.prevGrabPos.copy(s.mesh.position);
-
-      for (const [hk, h] of Object.entries(APP.hands || {})) {
-        if (!chronos.isHandInteracting(hk, h)) continue;
-        const hp = chronos.getHandPoint(h);
-        if (!hp) continue;
-        const d = hp.distanceTo(s.mesh.position);
-        if (d < s.radius + 0.065) {
-          const hv = chronos.handVel.get(hk) || new THREE.Vector3();
-          const spd = hv.length();
-          if (s.bonded && (spd > 0.32 || h.trigger || h.pinching)) {
-            s.bonded = false;
-            emitDebrisAndDust(s.mesh.position, hv.lengthSq() > 0.01 ? hv.clone().normalize() : new THREE.Vector3(0, 1, 0), 10, 5);
-          }
-          if (!s.bonded) {
-            const pushDir = s.mesh.position.clone().sub(hp).normalize();
-            const imp = pushDir.multiplyScalar(0.55).addScaledVector(hv, 0.72);
-            if (isFrozen) s.memVel.addScaledVector(imp, 0.5);
-            else s.vel.addScaledVector(imp, 0.55);
-          }
-        }
-      }
-    }
-  }
-
-  const tmpWVert = new THREE.Vector3(), tmpR = new THREE.Vector3(), tmpCross = new THREE.Vector3(), tmpRel = new THREE.Vector3();
-
-  function stepShardPhysics(dt) {
-    for (let i = 0; i < shards.length; i++) {
-      const s = shards[i];
-      if (s.bonded || s.ent.isHeld || s.ent.heldBy) continue;
-
-      s.vel.y -= 9.81 * dt;
-      s.mesh.position.addScaledVector(s.vel, dt);
-
-      const angSpd = s.angVel.length();
-      if (angSpd > 0.002) {
-        const ax = s.angVel.clone().divideScalar(angSpd);
-        s.mesh.quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(ax, angSpd * dt));
-      }
-
-      // Multi-vertex flush floor collision with real rotational torque!
-      let minY = Infinity, contactX = 0, contactZ = 0;
-      for (let vi = 0; vi < s.samplePts.length; vi++) {
-        tmpWVert.copy(s.samplePts[vi]).applyQuaternion(s.mesh.quaternion).add(s.mesh.position);
-        if (tmpWVert.y < minY) { minY = tmpWVert.y; contactX = tmpWVert.x; contactZ = tmpWVert.z; }
-      }
-
-      if (minY < 0.0) {
-        s.mesh.position.y += -minY;
-        tmpR.set(contactX - s.mesh.position.x, -s.mesh.position.y, contactZ - s.mesh.position.z);
-        tmpCross.crossVectors(s.angVel, tmpR);
-        const vpY = s.vel.y + tmpCross.y;
-        if (vpY < 0) {
-          const bounce = Math.abs(vpY) > 0.45 ? 0.24 : 0.0;
-          const jn = -(1.0 + bounce) * vpY;
-          s.vel.y += jn * 0.75;
-          // Torque from off-center corner hitting floor
-          s.angVel.x += tmpR.z * jn * 3.5;
-          s.angVel.z -= tmpR.x * jn * 3.5;
-          s.vel.x *= 0.80; s.vel.z *= 0.80;
-          s.angVel.multiplyScalar(0.76);
-        }
-      }
-
-      // Interactive Water Pool splash & buoyancy for falling Voronoi chunks
-      for (const pool of chronos.pools) {
-        if (pool.tryAbsorbSplash(s.mesh.position.x, s.mesh.position.y - s.radius, s.mesh.position.z, s.vel.y)) {
-          if (Math.abs(s.vel.y) > 0.75) pool.triggerSplashAt(s.mesh.position.x, s.mesh.position.z, Math.min(2.0, Math.abs(s.vel.y)));
-          s.vel.multiplyScalar(0.88);
-          s.angVel.multiplyScalar(0.85);
-        }
-      }
-    }
-
-    // Shard-to-Shard AND Shard-to-Bonded-Wall rigid collisions!
-    for (let i = 0; i < shards.length; i++) {
-      const a = shards[i];
-      for (let j = i + 1; j < shards.length; j++) {
-        const b = shards[j];
-        if (a.bonded && b.bonded) continue;
-
-        tmpRel.subVectors(a.mesh.position, b.mesh.position);
-        const minD = (a.radius + b.radius) * 0.84;
-        const d2 = tmpRel.lengthSq();
-        if (d2 >= minD * minD || d2 < 1e-8) continue;
-
-        const d = Math.sqrt(d2);
-        const n = tmpRel.divideScalar(d);
-        const pen = minD - d;
-
-        if (!a.bonded && !b.bonded) {
-          a.mesh.position.addScaledVector(n, pen * 0.5);
-          b.mesh.position.addScaledVector(n, -pen * 0.5);
-          const rv = tmpCross.subVectors(a.vel, b.vel).dot(n);
-          if (rv < 0) {
-            const imp = -0.64 * rv;
-            a.vel.addScaledVector(n, imp);
-            b.vel.addScaledVector(n, -imp);
-            a.angVel.add(new THREE.Vector3((Math.random()-0.5)*imp*4, (Math.random()-0.5)*imp*4, (Math.random()-0.5)*imp*4));
-            b.angVel.add(new THREE.Vector3((Math.random()-0.5)*imp*4, (Math.random()-0.5)*imp*4, (Math.random()-0.5)*imp*4));
-          }
-        } else {
-          // Dynamic shard hitting intact bonded slab!
-          const dyn = a.bonded ? b : a;
-          const dirN = a.bonded ? n.clone().negate() : n;
-          dyn.mesh.position.addScaledVector(dirN, pen);
-          const vn = dyn.vel.dot(dirN);
-          if (vn < 0) {
-            if (Math.abs(vn) > 1.8) {
-              // Heavy impact knocks the bonded shard loose too!
-              (a.bonded ? a : b).bonded = false;
-              emitDebrisAndDust(dyn.mesh.position, dirN, 6, 3);
-            }
-            dyn.vel.addScaledVector(dirN, -1.35 * vn);
-          }
-        }
-      }
-    }
-  }
-
-  const dummy = new THREE.Object3D();
-  function stepDebrisAndDust(dt) {
-    for (let i = 0; i < MAX_PEBBLES; i++) {
-      const p = pebbles[i];
-      if (!p.active || p.life <= 0) {
-        dummy.position.set(0, -99, 0); dummy.scale.setScalar(0.0001);
-        dummy.updateMatrix(); pebMesh.setMatrixAt(i, dummy.matrix);
-        continue;
-      }
-      p.life -= dt;
-      p.vel.y -= 9.81 * dt;
-      p.pos.addScaledVector(p.vel, dt);
-      if (p.pos.y < 0.008) {
-        p.pos.y = 0.008;
-        p.vel.y = Math.abs(p.vel.y) > 0.35 ? -p.vel.y * 0.35 : 0;
-        p.vel.x *= 0.82; p.vel.z *= 0.82;
-      }
-      dummy.position.copy(p.pos); dummy.rotation.copy(p.rot); dummy.scale.setScalar(p.scale);
-      dummy.updateMatrix(); pebMesh.setMatrixAt(i, dummy.matrix);
-    }
-    pebMesh.instanceMatrix.needsUpdate = true;
-
-    for (let i = 0; i < MAX_DUST; i++) {
-      const d = dustPuffs[i];
-      if (!d.active || d.age >= d.maxAge) {
-        dummy.position.set(0, -99, 0); dummy.scale.setScalar(0.0001);
-        dummy.updateMatrix(); dustMesh.setMatrixAt(i, dummy.matrix);
-        dustInfo[i * 2] = 0;
-        continue;
-      }
-      d.age += dt;
-      d.vel.multiplyScalar(Math.exp(-1.8 * dt));
-      d.pos.addScaledVector(d.vel, dt);
-      const k = d.age / d.maxAge;
-      dummy.position.copy(d.pos);
-      dummy.scale.setScalar(d.size * (1.0 + k * 2.2));
-      dummy.updateMatrix(); dustMesh.setMatrixAt(i, dummy.matrix);
-      dustInfo[i * 2] = Math.sin(Math.min(1, k * 4) * Math.PI * 0.5) * (1.0 - k) * 0.42;
-      dustInfo[i * 2 + 1] = d.seed;
-    }
-    dustMesh.instanceMatrix.needsUpdate = true;
-    dustInfoAttr.needsUpdate = true;
-  }
-
-  const sysHandle = {
-    mesh: rootGroup,
-    isAlive: () => (!fractured ? !!(rootGroup.parent && APP.entities.includes(intactEnt)) : shards.some((s) => s.mesh.parent)),
-    onFreezeChange(isFrozen) {
-      if (!isFrozen) {
-        for (const s of shards) {
-          if (s.memVel.lengthSq() > 1e-4) {
-            s.bonded = false; s.vel.add(s.memVel); s.angVel.add(s.memAngVel);
-            s.memVel.set(0, 0, 0); s.memAngVel.set(0, 0, 0);
-          }
-        }
-      }
-    },
-    step(dt, ch) {
-      if (ch.reversing) {
-        if (histRing.length) {
-          const snap = histRing.pop();
-          for (let i = 0; i < shards.length; i++) {
-            const st = snap.sh[i]; if (!st) continue;
-            shards[i].mesh.position.copy(st.p); shards[i].mesh.quaternion.copy(st.q);
-            shards[i].vel.copy(st.v); shards[i].angVel.copy(st.av); shards[i].bonded = st.b;
-          }
-        } else if (fractured) {
-          fractured = false;
-          shards.forEach((s) => APP.removeEntity?.(s.ent, false));
-          shards.length = 0;
-          rootGroup.add(intactMesh); APP.scene.add(rootGroup);
-          intactMesh.visible = true; intactHitCooldown = 0.6;
-          if (!APP.entities.includes(intactEnt)) APP.entities.push(intactEnt);
-        }
-        return;
-      }
-
-      if (ch.frozen) {
-        checkHandImpact(dt, true);
-        return;
-      }
-
-      checkHandImpact(dt, false);
-      if (fractured) stepShardPhysics(dt);
-      stepDebrisAndDust(dt);
-      if (fractured) {
-        histRing.push({
-          sh: shards.map((s) => ({ p: s.mesh.position.clone(), q: s.mesh.quaternion.clone(), v: s.vel.clone(), av: s.angVel.clone(), b: s.bonded }))
-        });
-        if (histRing.length > MAX_HIST) histRing.shift();
-      }
-    },
-    dispose() {
-      APP.pokeTargets?.delete(intactMesh);
-      outerTex.dispose(); innerTex.dispose(); outerMat.dispose(); innerMat.dispose();
-      pebGeo.dispose(); dustGeo.dispose(); dustMat.dispose();
-      if (pebMesh.parent) pebMesh.parent.remove(pebMesh);
-      if (dustMesh.parent) dustMesh.parent.remove(dustMesh);
-    }
-  };
-
-  chronos.systems.add(sysHandle);
-  return { ok: true, id: intactEnt.id, message: 'Spawned 48-cell Voronoi Slab! Hit or click any spot for small impact chips, dust, pebbles & colliding shards.' };
-})();
-@end
-
-# ----------------------------------------------------------------------
-# 7. Falling Interactive Verlet Cloth (Freeze, Sculpt/Pull, Force Memory & Rewind)
-# ----------------------------------------------------------------------
-@ability: spawn_verlet_cloth
-@pin: Verlet Cloth
-@desc: Spawns a falling 3D Verlet cloth sheet that collides with hands, pool & floor, freezes mid-fall, memorizes pulls, and rewinds smoothly.
-@match: cloth | cloth falling | fabric | silk | قماش | قطعة قماش
-@code:
-(function () {
-  const THREE = APP.THREE;
-  const chronos = APP.chronos;
-  if (!THREE || !APP.scene || !chronos) return { ok: false, error: 'Chronos not ready.' };
-
-  const COLS = 18, ROWS = 18, CW = 0.84, CH = 0.84;
-  const DX = CW / (COLS - 1), DY = CH / (ROWS - 1), DIAG = Math.hypot(DX, DY), COUNT = COLS * ROWS;
-
-  const cur = Array.from({ length: COUNT }, () => new THREE.Vector3());
-  const prev = Array.from({ length: COUNT }, () => new THREE.Vector3());
-  const memDelta = Array.from({ length: COUNT }, () => new THREE.Vector3());
-
-  const sp = APP.getSpawnPosition ? APP.getSpawnPosition(1.05, true) : new THREE.Vector3(0, 0, -1.05);
-  for (let r = 0; r < ROWS; r++) {
-    for (let c = 0; c < COLS; c++) {
-      const idx = r * COLS + c;
-      cur[idx].set(sp.x + (c / (COLS - 1) - 0.5) * CW, 1.48 + (Math.random() - 0.5) * 0.01, sp.z + (r / (ROWS - 1) - 0.5) * CH);
-      prev[idx].copy(cur[idx]);
-    }
-  }
-
-  const constraints = [];
-  for (let r = 0; r < ROWS; r++) {
-    for (let c = 0; c < COLS; c++) {
-      const i = r * COLS + c;
-      if (c < COLS - 1) constraints.push([i, i + 1, DX, 0.94]);
-      if (r < ROWS - 1) constraints.push([i, i + COLS, DY, 0.94]);
-      if (r < ROWS - 1 && c < COLS - 1) { constraints.push([i, i + COLS + 1, DIAG, 0.72]); constraints.push([i + 1, i + COLS, DIAG, 0.72]); }
-      if (c < COLS - 2) constraints.push([i, i + 2, DX * 2, 0.35]);
-      if (r < ROWS - 2) constraints.push([i, i + COLS * 2, DY * 2, 0.35]);
-    }
-  }
-
-  const geo = new THREE.BufferGeometry();
-  const posArr = new Float32Array(COUNT * 3), uvArr = new Float32Array(COUNT * 2), indices = [];
-  for (let r = 0; r < ROWS; r++) {
-    for (let c = 0; c < COLS; c++) {
-      const idx = r * COLS + c;
-      uvArr[idx * 2] = c / (COLS - 1); uvArr[idx * 2 + 1] = r / (ROWS - 1);
-      if (r < ROWS - 1 && c < COLS - 1) { const a = idx, b = idx + 1, d = idx + COLS, e = idx + COLS + 1; indices.push(a, d, b, b, d, e); }
-    }
-  }
-  geo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
-  geo.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
-  geo.setIndex(indices);
-
-  const texC = document.createElement('canvas'); texC.width = 256; texC.height = 256;
-  const tCtx = texC.getContext('2d'); tCtx.fillStyle = '#e11d48'; tCtx.fillRect(0, 0, 256, 256);
-  for (let i = 0; i < 256; i += 4) {
-    tCtx.fillStyle = i % 8 === 0 ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)';
-    tCtx.fillRect(i, 0, 2, 256); tCtx.fillRect(0, i, 256, 2);
-  }
-  const clothTex = new THREE.CanvasTexture(texC); clothTex.colorSpace = THREE.SRGBColorSpace;
-  const clothMat = new THREE.MeshPhysicalMaterial({ map: clothTex, roughness: 0.62, metalness: 0.04, sheen: 1.0, sheenRoughness: 0.35, side: THREE.DoubleSide });
-
-  const clothMesh = new THREE.Mesh(geo, clothMat);
-  clothMesh.castShadow = true; clothMesh.receiveShadow = true; clothMesh.frustumCulled = false;
-
-  const clothGroup = new THREE.Group();
-  clothGroup.name = 'Verlet_Falling_Cloth';
-  clothGroup.add(clothMesh);
-  APP.scene.add(clothGroup);
-
-  const clothEnt = APP.registerEntity(clothGroup, {
-    name: 'Falling Verlet Cloth', category: 'cloth', grabbable: false, physics: { enabled: false }
-  });
-
-  function syncBuffer() {
-    for (let i = 0; i < COUNT; i++) { posArr[i * 3] = cur[i].x; posArr[i * 3 + 1] = cur[i].y; posArr[i * 3 + 2] = cur[i].z; }
-    geo.attributes.position.needsUpdate = true; geo.computeVertexNormals(); geo.computeBoundingSphere();
-  }
-  syncBuffer();
-
-  const histRing = [], MAX_HIST = 200;
-  let grabIdx = -1, grabHand = null;
-  const tmpV = new THREE.Vector3();
-
-  function interactHands(dt, isFrozen) {
-    let stillGrab = false;
-    for (const [hk, h] of Object.entries(APP.hands || {})) {
-      if (!chronos.isHandInteracting(hk, h)) continue;
-      const hp = chronos.getHandPoint(h);
-      if (!hp) continue;
-      const hv = chronos.handVel.get(hk) || new THREE.Vector3();
-      const down = !!(h.pinching || h.trigger || h.gripping);
-
-      if (down && grabIdx === -1) {
-        let best = -1, bestD = 0.16;
-        for (let i = 0; i < COUNT; i++) { const d = cur[i].distanceTo(hp); if (d < bestD) { bestD = d; best = i; } }
-        if (best !== -1) { grabIdx = best; grabHand = hk; }
-      }
-      if (grabHand === hk && down && grabIdx !== -1) {
-        tmpV.copy(hp).sub(cur[grabIdx]);
-        cur[grabIdx].lerp(hp, 0.85);
-        if (isFrozen) memDelta[grabIdx].lerp(tmpV.multiplyScalar(0.35), 0.5);
-        else prev[grabIdx].copy(cur[grabIdx]);
-        stillGrab = true;
-      } else {
-        for (let i = 0; i < COUNT; i++) {
-          const d = cur[i].distanceTo(hp);
-          if (d < 0.10) {
-            tmpV.copy(cur[i]).sub(hp).normalize().multiplyScalar(0.10 - d);
-            cur[i].add(tmpV);
-            if (isFrozen) memDelta[i].addScaledVector(hv, dt * 0.45);
-          }
-        }
-      }
-    }
-    if (!stillGrab) { grabIdx = -1; grabHand = null; }
-  }
-
-  function stepVerlet(dt) {
-    const gStep = -6.8 * dt * dt;
-    for (let i = 0; i < COUNT; i++) {
-      if (i === grabIdx) continue;
-      const c = cur[i], p = prev[i];
-      const vx = (c.x - p.x) * 0.985, vy = (c.y - p.y) * 0.985, vz = (c.z - p.z) * 0.985;
-      p.copy(c);
-      c.x += vx; c.y += vy + gStep; c.z += vz;
-    }
-    for (let iter = 0; iter < 5; iter++) {
-      for (let k = 0; k < constraints.length; k++) {
-        const con = constraints[k], a = cur[con[0]], b = cur[con[1]];
-        tmpV.subVectors(b, a);
-        const d = tmpV.length(); if (d < 1e-6) continue;
-        const diff = ((d - con[2]) / d) * con[3];
-        if (con[0] === grabIdx) b.addScaledVector(tmpV, -diff);
-        else if (con[1] === grabIdx) a.addScaledVector(tmpV, diff);
-        else { a.addScaledVector(tmpV, diff * 0.5); b.addScaledVector(tmpV, -diff * 0.5); }
-      }
-      for (let i = 0; i < COUNT; i++) {
-        if (cur[i].y < 0.012) {
-          cur[i].y = 0.012;
-          prev[i].x = THREE.MathUtils.lerp(prev[i].x, cur[i].x, 0.35);
-          prev[i].z = THREE.MathUtils.lerp(prev[i].z, cur[i].z, 0.35);
-        }
-      }
-    }
-  }
-
-  const sysHandle = {
-    mesh: clothGroup,
-    isAlive: () => !!(clothGroup.parent && APP.entities.includes(clothEnt)),
-    onFreezeChange(isFrozen) {
-      if (!isFrozen) {
-        for (let i = 0; i < COUNT; i++) { prev[i].copy(cur[i]).sub(memDelta[i]); memDelta[i].set(0, 0, 0); }
-      }
-    },
-    step(dt, ch) {
-      if (ch.reversing) {
-        if (histRing.length) {
-          const snap = histRing.pop();
-          for (let i = 0; i < COUNT; i++) { cur[i].set(snap.c[i*3], snap.c[i*3+1], snap.c[i*3+2]); prev[i].set(snap.p[i*3], snap.p[i*3+1], snap.p[i*3+2]); }
-          syncBuffer();
-        }
-        return;
-      }
-      if (ch.frozen) {
-        interactHands(dt, true);
-        for (let iter = 0; iter < 3; iter++) {
-          for (let k = 0; k < constraints.length; k++) {
-            const con = constraints[k], a = cur[con[0]], b = cur[con[1]];
-            tmpV.subVectors(b, a); const d = tmpV.length(); if (d < 1e-6) continue;
-            const diff = ((d - con[2]) / d) * con[3];
-            if (con[0] === grabIdx) b.addScaledVector(tmpV, -diff);
-            else if (con[1] === grabIdx) a.addScaledVector(tmpV, diff);
-            else { a.addScaledVector(tmpV, diff * 0.5); b.addScaledVector(tmpV, -diff * 0.5); }
-          }
-        }
-        syncBuffer();
-        return;
-      }
-      interactHands(dt, false);
-      stepVerlet(dt);
-      syncBuffer();
-
-      const cSnap = new Float32Array(COUNT * 3), pSnap = new Float32Array(COUNT * 3);
-      for (let i = 0; i < COUNT; i++) {
-        cSnap[i*3] = cur[i].x; cSnap[i*3+1] = cur[i].y; cSnap[i*3+2] = cur[i].z;
-        pSnap[i*3] = prev[i].x; pSnap[i*3+1] = prev[i].y; pSnap[i*3+2] = prev[i].z;
-      }
-      histRing.push({ c: cSnap, p: pSnap });
-      if (histRing.length > MAX_HIST) histRing.shift();
-    },
-    dispose() { geo.dispose(); clothMat.dispose(); clothTex.dispose(); }
-  };
-
-  chronos.systems.add(sysHandle);
-  return { ok: true, id: clothEnt.id, message: 'Spawned falling Verlet Cloth!' };
-})();
+APP.pano6dof?.clear?.();
 @end
