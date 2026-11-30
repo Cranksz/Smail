@@ -1,13 +1,13 @@
 # ======================================================================
 # visual.txt — Fast Phone-Camera & WebXR-Stereo Realism Engine
-#              Turbulent Localized Smoke Clouds, Glowing Rim Edges,
-#              Bumps/Scratches/Smudges, Colored Object GI & Shadows,
-#              Stereo Bokeh Depth Blur, Motion Blur & CMOS Grain
+#              Object-Locked Bumps/Smudges/Micro-Scuffs, Subtle Grain,
+#              All-Material Glowing Rim Edges & Colored GI/Shadows,
+#              Turbulent Localized Smoke Clouds & Stereo WebXR DOF/Motion
 # ======================================================================
 
 @ability: visual_world_fx
 @autorun
-@desc: Fast phone-camera & Quest 2 WebXR-stereo rendering, procedural HDR IBL, glowing rim edges, turbulent localized smoke clouds, mutual colored GI/shadows between objects, micro-bumps/scratches/smudges, bokeh depth blur, shutter motion blur, CMOS grain, Matrix dissolve/materialize, 360/AR transitions, and realism toggle.
+@desc: Fast phone-camera & Quest 2 WebXR-stereo rendering, procedural HDR IBL, object-locked micro-detail, glowing rim edges across all materials, turbulent localized smoke clouds, mutual colored GI/shadows, stereo bokeh depth blur & motion blur, Matrix dissolve/materialize, 360/AR transitions, and realism toggle.
 @match: environment | passthrough | matrix mode | matrix black | construct mode | construct gray | default room | 360 | realism | photorealism | smoke | clouds | الواقعية | بيئة ماتريكس | الغرفة البيضاء | الواقع المعزز
 @code:
 (function () {
@@ -90,7 +90,7 @@
   emptyTex.needsUpdate = true;
 
   // ====================================================================
-  // 0. PRE-BAKED PROCEDURAL TEXTURES (Fast Bumps/Scratches/Smudges/Smoke)
+  // 0. PRE-BAKED PROCEDURAL TEXTURES (Bumps/Smudges/Subtle Scuffs/Smoke)
   // ====================================================================
   function createMatrixGlyphAtlas() {
     const size = 1024, cells = 8, cell = size / cells;
@@ -129,7 +129,7 @@
     return tex;
   }
 
-  // Tileable 512x512 Imperfection Map: R=Micro-Bump/Pores, G=Smudges/Grime, B=Scratches, A=Height
+  // Tileable 512x512 Imperfection Map: R=Micro-Grain/Pores, G=Soft Smudges, B=Subtle Hairline Scuffs, A=Bump Height
   function createSurfaceDetailTexture() {
     const size = 512;
     const c = document.createElement('canvas');
@@ -138,7 +138,6 @@
     const img = ctx.createImageData(size, size);
     const d = img.data;
 
-    // Seamless periodic value noise helper
     const h = (ix, iy, seed) => {
       const x = ((ix % 64) + 64) % 64;
       const y = ((iy % 64) + 64) % 64;
@@ -161,29 +160,29 @@
       for (let x = 0; x < size; x++) {
         const u = x / size;
         const micro = 0.55 * vNoise(u, v, 32, 1.1) + 0.45 * vNoise(u, v, 64, 2.3);
-        const fineGrain = Math.sin(x * 1.9 + y * 0.7) * 0.15 + Math.cos(y * 2.1 - x * 0.8) * 0.15 + vNoise(u, v, 64, 5.7) * 0.7;
-        const smudge = 0.60 * vNoise(u, v, 8, 3.4) + 0.40 * vNoise(u, v, 16, 4.9);
+        const fineGrain = Math.sin(x * 1.7 + y * 0.6) * 0.12 + Math.cos(y * 1.9 - x * 0.7) * 0.12 + vNoise(u, v, 64, 5.7) * 0.76;
+        const smudge = 0.62 * vNoise(u, v, 6, 3.4) + 0.38 * vNoise(u, v, 14, 4.9);
         const idx = (y * size + x) * 4;
         d[idx] = Math.max(0, Math.min(255, Math.round(fineGrain * 255)));
         d[idx + 1] = Math.max(0, Math.min(255, Math.round(smudge * 255)));
         d[idx + 2] = 0;
-        d[idx + 3] = Math.max(0, Math.min(255, Math.round((micro * 0.65 + fineGrain * 0.35) * 255)));
+        d[idx + 3] = Math.max(0, Math.min(255, Math.round((micro * 0.60 + fineGrain * 0.40) * 255)));
       }
     }
     ctx.putImageData(img, 0, 0);
 
-    // Paint crisp seamless micro-scratches into Blue channel & indent Alpha
+    // Subtle hairline scuffs (gentle, realistic, never exaggerated!)
     ctx.globalCompositeOperation = 'lighter';
-    for (let i = 0; i < 240; i++) {
+    for (let i = 0; i < 85; i++) {
       const sx = Math.random() * size, sy = Math.random() * size;
-      const len = 14 + Math.random() * 58;
+      const len = 8 + Math.random() * 26;
       const ang = Math.random() * Math.PI * 2;
       const ex = sx + Math.cos(ang) * len, ey = sy + Math.sin(ang) * len;
-      const w = 0.55 + Math.random() * 1.25;
-      const bright = Math.round(110 + Math.random() * 145);
+      const w = 0.45 + Math.random() * 0.45;
+      const bright = Math.round(45 + Math.random() * 75);
       for (let ox = -size; ox <= size; ox += size) {
         for (let oy = -size; oy <= size; oy += size) {
-          ctx.strokeStyle = `rgba(0, 0, ${bright}, 0.75)`;
+          ctx.strokeStyle = `rgba(0, 0, ${bright}, 0.35)`;
           ctx.lineWidth = w;
           ctx.beginPath();
           ctx.moveTo(sx + ox, sy + oy);
@@ -204,7 +203,7 @@
     return tex;
   }
 
-  // Tileable 256x256 Turbulent Curl-Smoke Texture (R=Billow, G=Filaments, B=Wisps)
+  // Tileable 256x256 Turbulent Curl-Smoke Texture
   function createTurbulentSmokeTexture() {
     const size = 256;
     const c = document.createElement('canvas');
@@ -490,7 +489,7 @@
   }
 
   // ====================================================================
-  // 3. CRISP MATRIX SKY DOME (Proper Multi-Line #includes!)
+  // 3. CRISP MATRIX SKY DOME
   // ====================================================================
   const skyUniforms = {
     uTime: { value: 0 }, uProgress: { value: 1.0 }, uModeA: { value: 0 }, uModeB: { value: 0 },
@@ -596,7 +595,7 @@
       '  if (outCol.a < 0.01) discard;',
       '  if (uVRGrain > 0.5 && uRealism > 0.5) {',
       '    vec2 cell = floor(gl_FragCoord.xy * 0.5);',
-      '    float g = (screenHash(cell + fract(uTime * 19.7) * 97.0) - 0.5) * 0.040;',
+      '    float g = (screenHash(cell + fract(uTime * 19.7) * 97.0) - 0.5) * 0.022;',
       '    outCol.rgb = max(vec3(0.0), outCol.rgb + vec3(g));',
       '  }',
       '  gl_FragColor = outCol;',
@@ -616,7 +615,7 @@
   scene.add(skyDome);
 
   // ====================================================================
-  // 4. SCRATCHED / SMUDGED TEXTURED FLOORS + COLORED OBJECT GI & SHADOWS
+  // 4. TEXTURED FLOORS + COLORED OBJECT GI & SHADOWS
   // ====================================================================
   const envGroup = new THREE.Group();
   envGroup.name = 'APP_VISUAL_ENV_GROUP';
@@ -680,19 +679,17 @@
         '  float gMin = gridLine(vWPos.xz, 4.0, 0.90) * 0.24;',
         '  float pulse = exp(-pow((fract(length(vWPos.xz) * 0.07 - uTime * uPulseSpeed) - 0.5) * 14.0, 2.0)) * 0.55;',
 
-        // Fast 2-tap floor bumps, smudges & scratches from baked detailTex
         '  vec4 det = texture2D(uDetailTex, vWPos.xz * 0.42);',
         '  vec4 detFine = texture2D(uDetailTex, vWPos.xz * 2.10);',
         '  float tileVar = 0.85 + 0.30 * hash21(floor(vWPos.xz));',
         '  float smudge = det.g;',
-        '  float scratches = clamp(det.b + detFine.b * 0.55, 0.0, 1.0);',
+        '  float scuffs = clamp(det.b * 0.45 + detFine.b * 0.55, 0.0, 1.0);',
 
-        '  vec3 col = uBase * (0.76 + 0.48 * smudge * uRealism) * tileVar;',
-        '  col *= (0.90 + 0.20 * detFine.r * uRealism);',
+        '  vec3 col = uBase * (0.78 + 0.44 * smudge * uRealism) * tileVar;',
+        '  col *= (0.92 + 0.16 * detFine.r * uRealism);',
         '  col = mix(col, uMinor * tileVar, gMin * 0.50 * uGridOpacity);',
-        '  col += mix(uMajor, vec3(0.45, 0.55, 0.65), 0.5) * scratches * 0.14 * uRealism;',
+        '  col += mix(uMajor, vec3(0.45, 0.55, 0.65), 0.5) * scuffs * 0.045 * uRealism;',
 
-        // Colored GI light pools & colored cast shadows from nearby 3D objects!
         '  if (uRealism > 0.5) {',
         '    vec2 shadowOffset = (uKeyDir.xz / max(0.35, uKeyDir.y));',
         '    for (int i = 0; i < 3; i++) {',
@@ -701,12 +698,12 @@
         '        float pRad = max(0.22, uGiPos[i].w);',
         '        float d = length(vWPos.xz - pPos.xz);',
         '        float heightFade = 1.0 - smoothstep(0.0, 2.2, max(0.0, pPos.y - pRad * 0.5));',
-        '        float giPool = exp(-pow(d / (pRad * 1.55), 1.8)) * heightFade * 0.40;',
+        '        float giPool = exp(-pow(d / (pRad * 1.55), 1.8)) * heightFade * 0.42;',
         '        col += uGiCol[i].rgb * giPool;',
         '        vec2 castCenter = pPos.xz - shadowOffset * max(0.0, pPos.y * 0.55);',
         '        float dCast = length(vWPos.xz - castCenter);',
         '        float castMask = exp(-pow(dCast / (pRad * 1.15), 2.2)) * heightFade;',
-        '        col = mix(col, col * mix(vec3(0.30), uGiCol[i].rgb * 0.85, 0.58), castMask * 0.54);',
+        '        col = mix(col, col * mix(vec3(0.30), uGiCol[i].rgb * 0.88, 0.60), castMask * 0.54);',
         '      }',
         '    }',
         '  }',
@@ -717,7 +714,7 @@
 
         '  if (uVRGrain > 0.5 && uRealism > 0.5) {',
         '    vec2 cell = floor(gl_FragCoord.xy * 0.5);',
-        '    float g = (screenHash(cell + fract(uTime * 19.7) * 97.0) - 0.5) * 0.040;',
+        '    float g = (screenHash(cell + fract(uTime * 19.7) * 97.0) - 0.5) * 0.022;',
         '    col = max(vec3(0.0), col + vec3(g));',
         '  }',
 
@@ -850,7 +847,6 @@
         '  if (r > 1.0) discard;',
         '  float radial = pow(clamp(1.0 - r, 0.0, 1.0), 1.55);',
         '  float bottomSoft = smoothstep(0.0, 0.24, vUv.y);',
-        // Fast 2-tap swirling curl-smoke advection using pre-baked smokeTex!
         '  vec2 uvA = vUv * 1.15 + vec2(uTime * 0.032 + uSeed * 0.37, -uTime * 0.018 + uSeed * 0.19);',
         '  vec3 sA = texture2D(uSmokeTex, uvA).rgb;',
         '  vec2 uvB = vUv * 1.65 + (sA.rb - 0.5) * 0.36 + vec2(-uTime * 0.028, uTime * 0.022 + uSeed * 0.53);',
@@ -876,7 +872,6 @@
   const smokePatchGeo = new THREE.PlaneGeometry(1, 1);
   const smokeMatList = [];
   const smokePuffs = [];
-  // 4 localized cloud clusters x 3 layered billboards = 12 fast planes!
   const cloudClusters = [
     { cx: -2.2, cy: 0.34, cz: -2.5, scale: 1.25, puffs: 3 },
     { cx:  2.3, cy: 0.36, cz: -2.8, scale: 1.35, puffs: 3 },
@@ -1014,8 +1009,8 @@
   }
 
   // ====================================================================
-  // 7. ULTRA-FAST TACTILE PBR SHADER (Pre-Baked Bumps/Scratches/Smudges,
-  //    Glowing Rim Edges, Mutual Colored GI/Shadows, Stereo CMOS Grain)
+  // 7. OBJECT-LOCKED TACTILE PBR SHADER (ALL LIT MATERIALS: Standard,
+  //    Physical, Phong, Lambert — Bumps/Smudges/Subtle Scuffs + Rim + GI)
   // ====================================================================
   const globalRealismUniforms = {
     uRealism: { value: 1.0 },
@@ -1030,15 +1025,24 @@
     uGiCol: { value: giColArray }
   };
 
+  function isPatchableLitMaterial(mat) {
+    return Boolean(
+      mat &&
+      typeof mat.onBeforeCompile === 'function' &&
+      (mat.isMeshStandardMaterial || mat.isMeshPhongMaterial || mat.isMeshLambertMaterial)
+    );
+  }
+
   function patchMaterialWithRealismShader(mat) {
-    if (!mat || !mat.isMeshStandardMaterial || typeof mat.onBeforeCompile !== 'function') return;
+    if (!isPatchableLitMaterial(mat)) return;
     if (mat.userData && (mat.userData.realPatched || mat.userData.skipRealism)) return;
 
+    const isPBR = Boolean(mat.isMeshStandardMaterial);
     const prevCompile = mat.onBeforeCompile;
     const prevKey = typeof mat.customProgramCacheKey === 'function' ? mat.customProgramCacheKey() : '';
 
     mat.customProgramCacheKey = function () {
-      return (prevKey ? prevKey + '|' : '') + 'wxr_photo_realism_v8_fast';
+      return (prevKey ? prevKey + '|' : '') + (isPBR ? 'wxr_photo_pbr_v9' : 'wxr_photo_lit_v9');
     };
 
     mat.onBeforeCompile = function (shader, r) {
@@ -1058,7 +1062,7 @@
       shader.uniforms.uGiCol = globalRealismUniforms.uGiCol;
 
       shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', '#include <common>\nvarying vec3 vRealWPos;\nvarying vec3 vRealWNorm;')
+        .replace('#include <common>', '#include <common>\nvarying vec3 vRealWPos;\nvarying vec3 vRealWNorm;\nvarying vec3 vRealLPos;\nvarying vec3 vRealLNorm;')
         .replace(
           '#include <defaultnormal_vertex>',
           [
@@ -1067,6 +1071,7 @@
             '#else',
             '  vRealWNorm = normalize((modelMatrix * vec4(objectNormal, 0.0)).xyz);',
             '#endif',
+            'vRealLNorm = normalize(normal);',
             '#include <defaultnormal_vertex>'
           ].join('\n')
         )
@@ -1074,6 +1079,7 @@
           '#include <project_vertex>',
           [
             '#include <project_vertex>',
+            'vRealLPos = position;',
             '#ifdef USE_INSTANCING',
             '  vRealWPos = (modelMatrix * instanceMatrix * vec4(transformed, 1.0)).xyz;',
             '#else',
@@ -1090,28 +1096,28 @@
         'uniform sampler2D uDetailTex;',
         'uniform vec4 uGiPos[3]; uniform vec4 uGiCol[3];',
         'varying vec3 vRealWPos; varying vec3 vRealWNorm;',
+        'varying vec3 vRealLPos; varying vec3 vRealLNorm;',
         'float realScreenHash(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }'
       ].join('\n');
 
-      // 2 cheap box-mapped texture reads -> rich bumps, smudges, scratches + mutual colored shadows!
+      // Object-locked box-mapped UVs (vRealLPos & vRealLNorm) so texture NEVER slides when moving/rotating!
       const fragColorHook = [
         '#include <color_fragment>',
-        'vec3 realAW = abs(vRealWNorm);',
-        'vec2 realBoxUV = (realAW.y > realAW.x && realAW.y > realAW.z) ? vRealWPos.xz : ((realAW.x > realAW.z) ? vRealWPos.zy : vRealWPos.xy);',
-        'vec4 realDetA = texture2D(uDetailTex, realBoxUV * 1.15);',
-        'vec4 realDetB = texture2D(uDetailTex, realBoxUV * 4.20 + vec2(0.37, 0.71));',
+        'vec3 realAL = abs(vRealLNorm);',
+        'vec2 realBoxUV = (realAL.y > realAL.x && realAL.y > realAL.z) ? vRealLPos.xz : ((realAL.x > realAL.z) ? vRealLPos.zy : vRealLPos.xy);',
+        'vec4 realDetA = texture2D(uDetailTex, realBoxUV * 1.8);',
+        'vec4 realDetB = texture2D(uDetailTex, realBoxUV * 5.6 + vec2(0.37, 0.71));',
         'if (uRealism > 0.5) {',
         '  float smudgeGrime = realDetA.g;',
-        '  float microTone = (realDetA.r - 0.5) * 0.12 + (realDetB.r - 0.5) * 0.08;',
-        '  float scratches = clamp(realDetA.b * 0.65 + realDetB.b * 0.85, 0.0, 1.0);',
-        '  float groundAO = mix(0.60, 1.0, smoothstep(0.0, 0.25, max(0.0, vRealWPos.y)));',
-        '  float underShade = mix(0.82, 1.0, clamp(vRealWNorm.y * 0.5 + 0.5, 0.0, 1.0));',
+        '  float microTone = (realDetA.r - 0.5) * 0.10 + (realDetB.r - 0.5) * 0.07;',
+        '  float scuffs = clamp(realDetA.b * 0.45 + realDetB.b * 0.55, 0.0, 1.0);',
+        '  float groundAO = mix(0.62, 1.0, smoothstep(0.0, 0.25, max(0.0, vRealWPos.y)));',
+        '  float underShade = mix(0.84, 1.0, clamp(vRealWNorm.y * 0.5 + 0.5, 0.0, 1.0));',
         '  vec3 dN = fwidth(normalize(vRealWNorm));',
-        '  float curv = clamp(length(dN) * 1.6, 0.0, 1.0);',
-        '  float cavityAO = mix(1.0, 0.70, curv * (1.0 - clamp(vRealWNorm.y * 0.5 + 0.5, 0.0, 1.0)));',
-        '  diffuseColor.rgb *= (1.0 + microTone) * mix(0.88, 1.06, smudgeGrime) * groundAO * underShade * cavityAO;',
-        '  diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 1.20 + vec3(0.03), scratches * 0.35);',
-        // Mutual colored shadow cast from neighboring entities
+        '  float curv = clamp(length(dN) * 1.5, 0.0, 1.0);',
+        '  float cavityAO = mix(1.0, 0.72, curv * (1.0 - clamp(vRealWNorm.y * 0.5 + 0.5, 0.0, 1.0)));',
+        '  diffuseColor.rgb *= (1.0 + microTone) * mix(0.89, 1.05, smudgeGrime) * groundAO * underShade * cavityAO;',
+        '  diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 1.06 + vec3(0.012), scuffs * 0.25);',
         '  for (int i = 0; i < 3; i++) {',
         '    if (uGiCol[i].w > 0.5) {',
         '      vec3 toO = uGiPos[i].xyz - vRealWPos;',
@@ -1120,30 +1126,29 @@
         '      if (dO > rO * 0.45 && dO < rO * 4.2) {',
         '        float sunBlock = smoothstep(0.25, 0.92, dot(toO / dO, uKeyLightDir));',
         '        float prox = exp(-pow((dO - rO * 0.5) / (rO * 1.8), 2.0));',
-        '        vec3 coloredShadow = mix(vec3(0.40), uGiCol[i].rgb * 0.95, 0.55);',
-        '        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * coloredShadow, sunBlock * prox * 0.60);',
+        '        vec3 coloredShadow = mix(vec3(0.40), uGiCol[i].rgb * 0.95, 0.58);',
+        '        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * coloredShadow, sunBlock * prox * 0.58);',
         '      }',
         '    }',
         '  }',
         '}'
       ].join('\n');
 
-      // Smudge blotches + scratch polish + micro-roughness variation
       const fragRoughHook = [
         '#include <roughnessmap_fragment>',
         'if (uRealism > 0.5) {',
-        '  float smudgeR = (realDetA.g - 0.5) * 0.42;',
-        '  float microR = (realDetB.r - 0.5) * 0.22;',
-        '  float sc = clamp(realDetA.b * 0.65 + realDetB.b * 0.85, 0.0, 1.0);',
-        '  roughnessFactor = clamp(roughnessFactor + smudgeR + microR - sc * 0.24, 0.07, 0.97);',
+        '  float smudgeR = (realDetA.g - 0.5) * 0.34;',
+        '  float microR = (realDetB.r - 0.5) * 0.18;',
+        '  float sc = clamp(realDetA.b * 0.45 + realDetB.b * 0.55, 0.0, 1.0);',
+        '  roughnessFactor = clamp(roughnessFactor + smudgeR + microR - sc * 0.09, 0.08, 0.97);',
         '}'
       ].join('\n');
 
-      // Screen-space dFdx/dFdy bump mapping from detailTex height & scratches (zero extra texture reads!)
+      // Tactile surface bumps (subtle scuff groove + organic grain)
       const fragNormHook = [
         '#include <normal_fragment_maps>',
         'if (uRealism > 0.5) {',
-        '  float bumpH = realDetA.a * 0.45 + realDetB.a * 0.55 - clamp(realDetB.b, 0.0, 1.0) * 0.65;',
+        '  float bumpH = realDetA.a * 0.45 + realDetB.a * 0.55 - clamp(realDetB.b, 0.0, 1.0) * 0.16;',
         '  vec3 dPdx = dFdx(vViewPosition);',
         '  vec3 dPdy = dFdy(vViewPosition);',
         '  float dBdx = dFdx(bumpH);',
@@ -1152,27 +1157,28 @@
         '  float det = dot(dPdx, cross(dPdy, normal));',
         '  if (abs(det) > 1e-6) {',
         '    float eyeDistN = length(vViewPosition);',
-        '    float bumpAmp = mix(0.08, 0.22, smoothstep(0.12, 0.90, roughnessFactor)) * (1.0 - smoothstep(6.0, 18.0, eyeDistN) * 0.6);',
-        '    normal = normalize(normal - (surfGrad / det) * bumpAmp * 0.015);',
+        (isPBR
+          ? '    float bumpAmp = mix(0.08, 0.22, smoothstep(0.12, 0.90, roughnessFactor)) * (1.0 - smoothstep(6.0, 18.0, eyeDistN) * 0.6);'
+          : '    float bumpAmp = 0.16 * (1.0 - smoothstep(6.0, 18.0, eyeDistN) * 0.6);'),
+        '    normal = normalize(normal - (surfGrad / det) * bumpAmp * 0.014);',
         '  }',
         '}'
       ].join('\n');
 
-      // Crisp Glowing Rim Edges + Emerald Floor Bounce + Mutual Colored Object-to-Object GI + SSS
+      // Glowing Rim Edges + Floor Bounce + Mutual Colored GI across ALL materials (matte, organic, dark & metal!)
       const fragEmissiveHook = [
         '#include <emissivemap_fragment>',
         'if (uRealism > 0.5) {',
         '  vec3 wn = normalize(vRealWNorm);',
         '  vec3 Vdir = normalize(vViewPosition);',
         '  float NdotV = clamp(abs(dot(normalize(normal), Vdir)), 0.0, 1.0);',
-        '  float floorProx = 1.0 - smoothstep(0.0, 0.85, max(0.0, vRealWPos.y));',
+        '  float floorProx = 1.0 - smoothstep(0.0, 0.90, max(0.0, vRealWPos.y));',
         '  float downward = clamp(-wn.y * 0.72 + 0.28, 0.0, 1.0);',
-        '  vec3 bounceLight = uEnvBounceCol * mix(vec3(0.24), diffuseColor.rgb, 0.75) * floorProx * downward * 0.48 * uBounceStrength;',
-        '  float rimCore = pow(1.0 - NdotV, 3.3);',
-        '  float rimHalo = pow(1.0 - NdotV, 2.0) * 0.22;',
-        '  float sssWrap = smoothstep(0.20, 0.92, roughnessFactor) * (1.0 - metalnessFactor * 0.85);',
-        '  vec3 edgeCol = mix(uEnvRimCol, vec3(0.82, 1.0, 0.92), rimCore * 0.65);',
-        '  vec3 rimGlow = edgeCol * (rimCore * 1.15 + rimHalo) * (0.55 + 0.45 * sssWrap) * uBounceStrength;',
+        '  vec3 bounceLight = uEnvBounceCol * mix(vec3(0.32), diffuseColor.rgb, 0.65) * floorProx * downward * 0.50 * uBounceStrength;',
+        '  float rimCore = pow(1.0 - NdotV, 2.7);',
+        '  float rimHalo = pow(1.0 - NdotV, 1.7) * 0.26;',
+        '  vec3 edgeCol = mix(uEnvRimCol, vec3(0.84, 1.0, 0.92), rimCore * 0.60);',
+        '  vec3 rimGlow = edgeCol * (rimCore * 1.15 + rimHalo) * uBounceStrength;',
         '  vec3 mutualGI = vec3(0.0);',
         '  for (int i = 0; i < 3; i++) {',
         '    if (uGiCol[i].w > 0.5) {',
@@ -1182,12 +1188,12 @@
         '      if (dO > rO * 0.45 && dO < rO * 4.2) {',
         '        float facing = clamp(dot(wn, toO / dO) * 0.65 + 0.35, 0.0, 1.0);',
         '        float falloff = exp(-pow(dO / (rO * 2.0), 1.8));',
-        '        mutualGI += uGiCol[i].rgb * diffuseColor.rgb * facing * falloff * 0.70;',
+        '        mutualGI += uGiCol[i].rgb * mix(vec3(0.28), diffuseColor.rgb, 0.65) * facing * falloff * 0.75;',
         '      }',
         '    }',
         '  }',
         '  float wrapL = clamp((dot(wn, uKeyLightDir) + 0.45) / 1.45, 0.0, 1.0);',
-        '  vec3 sssTint = diffuseColor.rgb * vec3(1.16, 0.88, 0.74) * wrapL * pow(1.0 - NdotV, 2.2) * sssWrap * 0.14;',
+        '  vec3 sssTint = diffuseColor.rgb * vec3(1.16, 0.88, 0.74) * wrapL * pow(1.0 - NdotV, 2.2) * 0.12;',
         '  totalEmissiveRadiance += bounceLight + rimGlow + mutualGI + sssTint;',
         '}'
       ].join('\n');
@@ -1199,19 +1205,23 @@
         '  float gG = realScreenHash(cell + fract(uRealTime * 19.7) * 97.0 + 13.7) - 0.5;',
         '  float gB = realScreenHash(cell + fract(uRealTime * 19.7) * 97.0 + 29.3) - 0.5;',
         '  float lum = dot(gl_FragColor.rgb, vec3(0.299, 0.587, 0.114));',
-        '  float amp = mix(0.052, 0.018, clamp(lum * 1.3, 0.0, 1.0));',
-        '  gl_FragColor.rgb = clamp(gl_FragColor.rgb + mix(vec3(gG), vec3(gR, gG, gB), 0.35) * amp, 0.0, 1.0);',
+        '  float amp = mix(0.026, 0.009, clamp(lum * 1.3, 0.0, 1.0));',
+        '  gl_FragColor.rgb = clamp(gl_FragColor.rgb + mix(vec3(gG), vec3(gR, gG, gB), 0.30) * amp, 0.0, 1.0);',
         '}',
         '#include <dithering_fragment>'
       ].join('\n');
 
-      shader.fragmentShader = shader.fragmentShader
+      let fs = shader.fragmentShader
         .replace('#include <common>', fragCommon)
         .replace('#include <color_fragment>', fragColorHook)
-        .replace('#include <roughnessmap_fragment>', fragRoughHook)
         .replace('#include <normal_fragment_maps>', fragNormHook)
         .replace('#include <emissivemap_fragment>', fragEmissiveHook)
         .replace('#include <dithering_fragment>', fragVRGrainHook);
+
+      if (isPBR) {
+        fs = fs.replace('#include <roughnessmap_fragment>', fragRoughHook);
+      }
+      shader.fragmentShader = fs;
     };
 
     mat.userData = mat.userData || {};
@@ -1244,7 +1254,7 @@
   }
 
   // ====================================================================
-  // 8. FAST OPTICAL POST-PROCESSING (Desktop FBO + Stereo WebXR VR FBO!)
+  // 8. FAST OPTICAL POST-PROCESSING (Desktop FBO + Stereo WebXR VR/AR FBO)
   // ====================================================================
   let canHalfFloat = false;
   let hasDepthTex = false;
@@ -1333,7 +1343,7 @@
         uTexel: { value: new THREE.Vector2(1 / 1280, 1 / 720) }, uTime: { value: 0 },
         uExposure: { value: 1.12 }, uBloomStrength: { value: 0.42 },
         uHasDepth: { value: 0.0 }, uDofEnabled: { value: 1.0 }, uSsaoEnabled: { value: 1.0 },
-        uStereoMode: { value: 0.0 }, uFullRes: { value: new THREE.Vector2(1280, 720) }, uEyeSplitU: { value: 0.5 },
+        uStereoMode: { value: 0.0 }, uIsAR: { value: 0.0 }, uFullRes: { value: new THREE.Vector2(1280, 720) }, uEyeSplitU: { value: 0.5 },
         uNear: { value: 0.03 }, uFar: { value: 120.0 }, uTanHalfFov: { value: 0.637 },
         uAspect: { value: 1.777 }, uFocusDist: { value: 1.35 }, uMotionVec: { value: new THREE.Vector2(0, 0) }
       },
@@ -1342,7 +1352,7 @@
         'uniform sampler2D tScene; uniform sampler2D tDepth; uniform sampler2D tBloom;',
         'uniform vec2 uTexel; uniform float uTime; uniform float uExposure; uniform float uBloomStrength;',
         'uniform float uHasDepth; uniform float uDofEnabled; uniform float uSsaoEnabled;',
-        'uniform float uStereoMode; uniform vec2 uFullRes; uniform float uEyeSplitU;',
+        'uniform float uStereoMode; uniform float uIsAR; uniform vec2 uFullRes; uniform float uEyeSplitU;',
         'uniform float uNear; uniform float uFar; uniform float uTanHalfFov; uniform float uAspect;',
         'uniform float uFocusDist; uniform vec2 uMotionVec; varying vec2 vUv;',
 
@@ -1375,15 +1385,15 @@
         '  lensUV = vec2(clamp(lensUV.x, minU, maxU), clamp(lensUV.y, 0.001, 0.999));',
         '  vec2 clampMin = vec2(minU, 0.001); vec2 clampMax = vec2(maxU, 0.999);',
 
-        // Fast lens edge CA + subtle phone lens softness
-        '  float edgeCA = pow(clamp(length(centered) * 1.6, 0.0, 1.0), 2.2) * 0.0016;',
+        '  float edgeCA = pow(clamp(length(centered) * 1.6, 0.0, 1.0), 2.2) * 0.0015;',
         '  vec2 caDir = normalize(centered + 0.0001) * edgeCA;',
+        '  vec4 centerTex = texture2D(tScene, lensUV);',
         '  vec3 sharpCol = vec3(',
         '    texture2D(tScene, clamp(lensUV + caDir, clampMin, clampMax)).r,',
-        '    texture2D(tScene, lensUV).g,',
+        '    centerTex.g,',
         '    texture2D(tScene, clamp(lensUV - caDir, clampMin, clampMax)).b',
         '  );',
-        '  vec3 col = sharpCol;',
+        '  vec4 colA = vec4(sharpCol, centerTex.a);',
         '  float centerDepth = 10.0;',
         '  float rawZ = 1.0;',
 
@@ -1391,14 +1401,14 @@
         '    rawZ = texture2D(tDepth, lensUV).x;',
         '    centerDepth = getViewDist(lensUV);',
 
-        // 1. FAST 8-TAP GOLDEN-ANGLE BOKEH DEPTH BLUR (Desktop + WebXR Stereo!)
+        // 1. 8-TAP GOLDEN-ANGLE BOKEH DEPTH BLUR (Desktop + WebXR VR & AR!)
         '    if (uDofEnabled > 0.5) {',
         '      float coc = computeCoC(centerDepth);',
         '      if (coc > 0.025) {',
-        '        float maxPx = (uStereoMode > 0.5 ? 11.0 : 14.5) * coc;',
+        '        float maxPx = (uStereoMode > 0.5 ? 11.5 : 14.5) * coc;',
         '        vec2 bokehStep = uTexel * maxPx;',
         '        float rotAng = randHash(gl_FragCoord.xy) * 6.283185;',
-        '        vec3 acc = sharpCol;',
+        '        vec4 acc = colA;',
         '        float wSum = 1.0;',
         '        for (int i = 1; i <= 8; i++) {',
         '          float fi = float(i);',
@@ -1408,16 +1418,16 @@
         '          float tapD = getViewDist(tapUV);',
         '          float tapCoC = computeCoC(tapD);',
         '          float bgMask = (tapD >= centerDepth - 0.14) ? 1.0 : clamp(tapCoC * 2.2, 0.15, 1.0);',
-        '          vec3 tapCol = texture2D(tScene, tapUV).rgb;',
-        '          float w = bgMask * (1.0 + dot(tapCol, vec3(0.3, 0.6, 0.1)) * 0.45 * coc);',
-        '          acc += tapCol * w;',
+        '          vec4 tapSamp = texture2D(tScene, tapUV);',
+        '          float w = bgMask * (1.0 + dot(tapSamp.rgb, vec3(0.3, 0.6, 0.1)) * 0.45 * coc);',
+        '          acc += tapSamp * w;',
         '          wSum += w;',
         '        }',
-        '        col = mix(sharpCol, acc / wSum, smoothstep(0.025, 0.30, coc));',
+        '        colA = mix(colA, acc / wSum, smoothstep(0.025, 0.30, coc));',
         '      }',
         '    }',
 
-        // 2. FAST 4-TAP SSAO + COLOR-BLEED GI BOUNCE BETWEEN NEARBY OBJECTS
+        // 2. FAST 4-TAP SSAO + COLOR-BLEED GI BOUNCE
         '    if (uSsaoEnabled > 0.5 && rawZ < 0.9995 && centerDepth < 20.0) {',
         '      vec3 P = getViewPos(eyeUV, centerDepth);',
         '      vec2 dxUV = clamp(lensUV + vec2(uTexel.x * 2.0, 0.0), clampMin, clampMax);',
@@ -1445,28 +1455,31 @@
         '      float fadeDist = 1.0 - smoothstep(10.0, 20.0, centerDepth);',
         '      float ao = 1.0 - clamp((occ / 4.0) * 1.40, 0.0, 0.58) * fadeDist;',
         '      vec3 indirectGI = (giBounce / 4.0) * 0.45 * fadeDist;',
-        '      col = col * ao + indirectGI * (0.35 + 0.65 * ao);',
+        '      colA.rgb = colA.rgb * ao + indirectGI * (0.35 + 0.65 * ao);',
         '    }',
         '  }',
 
-        // 3. FAST 5-TAP SHUTTER MOTION BLUR (Desktop + WebXR Stereo!)
+        // 3. 5-TAP SHUTTER MOTION BLUR (Desktop + WebXR VR & AR!)
         '  float mLen = length(uMotionVec);',
         '  if (mLen > 0.0005) {',
         '    vec2 mv = uMotionVec * vec2(uStereoMode > 0.5 ? 0.5 : 1.0, 1.0);',
-        '    vec3 mAcc = col * 0.32;',
-        '    mAcc += texture2D(tScene, clamp(lensUV + mv * 0.42, clampMin, clampMax)).rgb * 0.22;',
-        '    mAcc += texture2D(tScene, clamp(lensUV - mv * 0.42, clampMin, clampMax)).rgb * 0.22;',
-        '    mAcc += texture2D(tScene, clamp(lensUV + mv * 0.88, clampMin, clampMax)).rgb * 0.12;',
-        '    mAcc += texture2D(tScene, clamp(lensUV - mv * 0.88, clampMin, clampMax)).rgb * 0.12;',
-        '    col = mAcc;',
+        '    vec4 mAcc = colA * 0.32;',
+        '    mAcc += texture2D(tScene, clamp(lensUV + mv * 0.42, clampMin, clampMax)) * 0.22;',
+        '    mAcc += texture2D(tScene, clamp(lensUV - mv * 0.42, clampMin, clampMax)) * 0.22;',
+        '    mAcc += texture2D(tScene, clamp(lensUV + mv * 0.88, clampMin, clampMax)) * 0.12;',
+        '    mAcc += texture2D(tScene, clamp(lensUV - mv * 0.88, clampMin, clampMax)) * 0.12;',
+        '    colA = mAcc;',
         '  }',
 
-        // 4. BLOOM + AGX + VIGNETTE + AUTHENTIC PHONE CMOS SENSOR GRAIN
-        '  vec3 hdr = col + texture2D(tBloom, lensUV).rgb * uBloomStrength;',
+        // Preserve AR Passthrough transparency cleanly
+        '  if (uIsAR > 0.5 && colA.a < 0.012) discard;',
+
+        // 4. BLOOM + AGX + SUBTLE VIGNETTE + REDUCED PHONE CMOS GRAIN
+        '  vec3 hdr = colA.rgb + texture2D(tBloom, lensUV).rgb * uBloomStrength;',
         '  hdr *= uExposure;',
         '  vec3 graded = linearToSRGB(agxApprox(hdr));',
         '  graded = mix(graded, smoothstep(vec3(0.0), vec3(1.0), graded), 0.08);',
-        '  graded *= 1.0 - smoothstep(0.50, 1.24, length(centered) * 1.42) * (uStereoMode > 0.5 ? 0.09 : 0.15);',
+        '  if (uIsAR < 0.5) graded *= 1.0 - smoothstep(0.50, 1.24, length(centered) * 1.42) * (uStereoMode > 0.5 ? 0.08 : 0.14);',
 
         '  float lum = dot(graded, vec3(0.299, 0.587, 0.114));',
         '  vec2 gCell = floor(gl_FragCoord.xy * 0.5);',
@@ -1474,10 +1487,11 @@
         '  float gR = randHash(gCell + tSeed) - 0.5;',
         '  float gG = randHash(gCell + tSeed + 19.7) - 0.5;',
         '  float gB = randHash(gCell + tSeed + 41.3) - 0.5;',
-        '  float grainAmp = mix(0.052, 0.016, clamp(lum * 1.35, 0.0, 1.0));',
-        '  graded += mix(vec3(gG), vec3(gR, gG, gB), 0.36) * grainAmp;',
+        '  float grainAmp = mix(0.026, 0.008, clamp(lum * 1.35, 0.0, 1.0));',
+        '  graded += mix(vec3(gG), vec3(gR, gG, gB), 0.30) * grainAmp;',
 
-        '  gl_FragColor = vec4(clamp(graded, 0.0, 1.0), 1.0);',
+        '  float outAlpha = (uIsAR > 0.5) ? clamp(colA.a, 0.0, 1.0) : 1.0;',
+        '  gl_FragColor = vec4(clamp(graded, 0.0, 1.0), outAlpha);',
         '}'
       ].join('\n')
     });
@@ -1557,7 +1571,6 @@
   }
 
   const tmpSizeVec = new THREE.Vector2();
-  const savedXRVP = new THREE.Vector4();
   if (renderer && origRendererState) {
     renderer.render = function (targetScene, targetCam) {
       const inXR = Boolean(renderer.xr && renderer.xr.isPresenting);
@@ -1566,8 +1579,8 @@
 
       diag.xrActive = inXR;
 
-      // 1) WebXR Stereo Post-Processing (VR Immersive Mode -> Depth Blur + Motion Blur + Bloom + CMOS Grain!)
-      if (inXR && !inAR && realismEnabled && postState.enabled && postState.xrPostEnabled && !postState.insideRender && curTarget === null && targetScene === scene) {
+      // 1) WebXR Stereo FBO Post-Processing (Works in BOTH VR and AR!)
+      if (inXR && realismEnabled && postState.enabled && postState.xrPostEnabled && !postState.insideRender && curTarget === null && targetScene === scene) {
         const xrCam = renderer.xr.getCamera();
         const c0 = xrCam?.cameras?.[0], c1 = xrCam?.cameras?.[1];
         if (xrCam?.isArrayCamera && c0?.viewport && c1?.viewport && c0.viewport.z > 16 && c1.viewport.z > 16 && c1.viewport.x >= c0.viewport.x + c0.viewport.z - 4) {
@@ -1575,6 +1588,7 @@
           const prevXR = renderer.xr.enabled;
           const prevAutoClear = renderer.autoClear;
           const prevTM = renderer.toneMapping;
+          const prevPR = renderer.getPixelRatio();
           try {
             initPostResources();
             const fullW = Math.max(c0.viewport.x + c0.viewport.z, c1.viewport.x + c1.viewport.z);
@@ -1584,6 +1598,8 @@
 
             const sx = sceneRT.width / fullW, sy = sceneRT.height / fullH;
 
+            // CRITICAL FIX: setPixelRatio(1) so setViewport/setScissor use exact raw XR pixels (not 2x!)
+            renderer.setPixelRatio(1);
             renderer.xr.enabled = false;
             setCustomShaderOutputEncoding(false);
             renderer.toneMapping = THREE.NoToneMapping;
@@ -1593,7 +1609,7 @@
             renderer.clear(true, true, false);
             renderer.autoClear = false;
 
-            // Left Eye
+            // Left Eye -> Left Half of sceneRT
             const lx = Math.floor(c0.viewport.x * sx), ly = Math.floor(c0.viewport.y * sy);
             const lw = Math.floor(c0.viewport.z * sx), lh = Math.floor(c0.viewport.w * sy);
             renderer.setViewport(lx, ly, lw, lh);
@@ -1601,7 +1617,7 @@
             renderer.setScissorTest(true);
             origRendererState.renderFn.call(renderer, scene, c0);
 
-            // Right Eye
+            // Right Eye -> Right Half of sceneRT
             const rx = Math.floor(c1.viewport.x * sx), ry = Math.floor(c1.viewport.y * sy);
             const rw = Math.floor(c1.viewport.z * sx), rh = Math.floor(c1.viewport.w * sy);
             renderer.setViewport(rx, ry, rw, rh);
@@ -1626,6 +1642,7 @@
             postCompositeMat.uniforms.uDofEnabled.value = postState.dofEnabled ? 1.0 : 0.0;
             postCompositeMat.uniforms.uSsaoEnabled.value = postState.ssaoEnabled ? 1.0 : 0.0;
             postCompositeMat.uniforms.uStereoMode.value = 1.0;
+            postCompositeMat.uniforms.uIsAR.value = inAR ? 1.0 : 0.0;
             postCompositeMat.uniforms.uFullRes.value.set(fullW, fullH);
             postCompositeMat.uniforms.uEyeSplitU.value = c1.viewport.x / fullW;
             postCompositeMat.uniforms.uTexel.value.set(1 / sceneRT.width, 1 / sceneRT.height);
@@ -1640,12 +1657,14 @@
             postCompositeMat.uniforms.uMotionVec.value.copy(postState.motionBlurEnabled ? postState.motionVec : tmpSizeVec.set(0, 0));
 
             postQuad.material = postCompositeMat;
+            renderer.setPixelRatio(prevPR);
             renderer.toneMapping = prevTM;
             renderer.xr.enabled = prevXR;
+            renderer.autoClear = prevAutoClear;
             renderer.setRenderTarget(null);
             origRendererState.renderFn.call(renderer, postScene, postCam);
 
-            diag.postMode = 'xr_stereo_fbo';
+            diag.postMode = inAR ? 'xr_ar_stereo_fbo' : 'xr_vr_stereo_fbo';
             diag.ssaoGiActive = hasDepth && postState.ssaoEnabled;
             diag.dofActive = hasDepth && postState.dofEnabled;
             diag.motionBlurActive = postState.motionBlurEnabled;
@@ -1653,13 +1672,9 @@
             return;
           } catch (err) {
             diag.lastError = 'XRPost: ' + err.message;
-            renderer.setScissorTest(false);
-            renderer.autoClear = prevAutoClear;
-            renderer.toneMapping = prevTM;
-            renderer.xr.enabled = prevXR;
-            renderer.setRenderTarget(null);
-            setCustomShaderOutputEncoding(true);
           } finally {
+            renderer.setPixelRatio(prevPR);
+            renderer.setScissorTest(false);
             renderer.autoClear = prevAutoClear;
             renderer.toneMapping = prevTM;
             renderer.xr.enabled = prevXR;
@@ -1669,7 +1684,7 @@
         }
       }
 
-      // 2) WebXR Native Stereo Fallback (AR Passthrough or non-side-by-side XR layers)
+      // 2) WebXR Native Stereo Fallback
       if (inXR) {
         diag.postMode = realismEnabled ? (inAR ? 'ar_passthrough_native' : 'vr_native_stereo') : 'disabled';
         diag.ssaoGiActive = false; diag.dofActive = false; diag.motionBlurActive = false;
@@ -1733,6 +1748,7 @@
         postCompositeMat.uniforms.uDofEnabled.value = postState.dofEnabled ? 1.0 : 0.0;
         postCompositeMat.uniforms.uSsaoEnabled.value = postState.ssaoEnabled ? 1.0 : 0.0;
         postCompositeMat.uniforms.uStereoMode.value = 0.0;
+        postCompositeMat.uniforms.uIsAR.value = 0.0;
         postCompositeMat.uniforms.uTexel.value.set(1 / sceneRT.width, 1 / sceneRT.height);
         postCompositeMat.uniforms.uTime.value = performance.now() * 0.001;
         postCompositeMat.uniforms.uExposure.value = currentEnv === 'construct_gray' ? 0.96 : (currentEnv === 'matrix_black' ? 1.12 : 1.08);
@@ -2025,7 +2041,7 @@
     };
     const prevCompile = mat.onBeforeCompile;
     const prevKey = typeof mat.customProgramCacheKey === 'function' ? mat.customProgramCacheKey() : '';
-    mat.customProgramCacheKey = function () { return (prevKey ? prevKey + '|' : '') + 'wxr_pro_matrix_v8'; };
+    mat.customProgramCacheKey = function () { return (prevKey ? prevKey + '|' : '') + 'wxr_pro_matrix_v9'; };
     mat.onBeforeCompile = function (shader, r) {
       if (prevCompile && prevCompile !== mat.onBeforeCompile) { try { prevCompile.call(mat, shader, r); } catch (_) {} }
       Object.assign(shader.uniforms, uniforms);
@@ -2089,7 +2105,13 @@
         let m = mats[i]; if (!m) continue;
         if (!m.userData || m.userData.proMatrixOwner !== rootObj.uuid) {
           if (clonedMap.has(m)) m = clonedMap.get(m);
-          else { const c = m.clone(); c.userData = Object.assign({}, m.userData || {}, { proMatrixOwner: rootObj.uuid }); clonedMap.set(m, c); m = c; }
+          else {
+            const c = m.clone();
+            c.userData = Object.assign({}, m.userData || {}, { proMatrixOwner: rootObj.uuid });
+            delete c.userData.proMatrixUniforms;
+            clonedMap.set(m, c);
+            m = c;
+          }
         }
         const u = patchMaterialWithMatrixShader(m);
         if (u) {
@@ -2190,7 +2212,7 @@
   // 14. PER-FRAME UPDATE, AUTO-FOCUS (DESKTOP + WEBXR), MOTION & GI
   // ====================================================================
   let emaDt = 0.0167, lastMatScan = 0, lastDiagLog = 0;
-  const focusRaycaster = new THREE.Raycaster(), focusCenterNDC = new THREE.Vector2(0, 0);
+  const focusRaycaster = new THREE.Raycaster();
   const tmpCamPos = new THREE.Vector3(), tmpCamPosB = new THREE.Vector3(), tmpCamDir = new THREE.Vector3();
   const tmpQuat = new THREE.Quaternion(), tmpDeltaQuat = new THREE.Quaternion(), tmpInvPrevQuat = new THREE.Quaternion();
   const tmpEuler = new THREE.Euler(0, 0, 0, 'YXZ'), tmpDeltaMove = new THREE.Vector3(), tmpRight = new THREE.Vector3();
@@ -2222,7 +2244,6 @@
     if (!activeCam) return;
     getActiveCameraInfo(activeCam);
 
-    // Center-gaze auto-focus works in BOTH Desktop AND WebXR!
     if (realismEnabled && postState.dofEnabled && now - postState.lastFocusRayTime > 0.14) {
       postState.lastFocusRayTime = now;
       try {
@@ -2492,3 +2513,4 @@
   });
 })();
 @end
+
