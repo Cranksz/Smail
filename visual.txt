@@ -1,15 +1,14 @@
 # ======================================================================
-# visual.txt — Ultra-Fast Phone-Camera Realism & WebXR-Only Optical Engine
-#              Zero Desktop FBO Lag, Native CMOS Grain & AgX, Object-
-#              Locked Tactile PBR, Turbulent Localized Smoke Clouds,
-#              WebXR-Only Per-Eye Motion Blur & Depth Blur,
-#              360° Photos/Videos (Ground Parallax + Sun-Matched IBL),
-#              & WebWorker-Accelerated .PLY / .SPZ / .SOG Gaussian Splats
+# visual.txt — Smooth Phone-Camera & WebXR-Stereo Realism Engine
+#              Real-Floor Shadows (XR Plane-Aware), Clean 360° Photos &
+#              Videos, Joystick + Two-Hand Pinch Object Resizing,
+#              WebXR-Only Per-Eye Motion Blur & Depth Blur (Fixed),
+#              & Smooth GLB / .PLY / .SPZ / .SOG Gaussian Splat Scenes
 # ======================================================================
 
 @ability: visual_world_fx
 @autorun
-@desc: Fast phone-camera realism (zero desktop FBO lag), WebXR-only per-eye depth blur & motion blur, object-locked tactile micro-detail, glowing rim edges, mutual colored GI/shadows, turbulent localized smoke clouds, 360° photo/video environments with ground parallax & sun-matched IBL, GLB environments, and .PLY/.SPZ/.SOG Gaussian splat scenes.
+@desc: Fast phone-camera & WebXR-stereo rendering, object-locked tactile PBR, real-floor shadows, joystick & two-hand pinch object resizing, WebXR-only per-eye motion blur & depth blur, clean 360° photos/videos, fast GLB environments, and smooth WebWorker-accelerated .PLY/.SPZ/.SOG Gaussian splats.
 @match: environment | passthrough | matrix mode | matrix black | construct mode | construct gray | default room | 360 | glb scene | splat | ply | spz | sog | scene | realism | photorealism | smoke | clouds | الواقعية | بيئة ماتريكس | الغرفة البيضاء | الواقع المعزز
 @code:
 (function () {
@@ -55,6 +54,7 @@
     convertedUnlitCount: 0,
     giProbesActive: 0,
     contactShadowsActive: 0,
+    realFloorY: 0,
     localSmokeCloudsActive: false,
     xrDofActive: false,
     xrMotionBlurActive: false,
@@ -105,9 +105,9 @@
   emptyTex.needsUpdate = true;
 
   const TUNE = {
-    xrDofStrength: 1.20,
-    xrMotionGain: 9.0,
-    xrMotionMax: 0.085,
+    xrDofStrength: 1.35,
+    xrMotionGain: 14.0,
+    xrMotionMax: 0.095,
     xrMotionSmooth: 0.78,
     grainScale: 1.0
   };
@@ -282,7 +282,7 @@
   const contactShadowTex = createContactShadowTexture();
 
   // ====================================================================
-  // 1. BALANCED NATURAL HDR IBL + 360° PHOTO/VIDEO + GLB/SPLAT IBL
+  // 1. BALANCED NATURAL HDR IBL + 360° PHOTO/VIDEO + GLB IBL
   // ====================================================================
   let pmremGen = null;
   const pmremCache = new Map();
@@ -337,7 +337,6 @@
       customEnvPalette.horizon.copy(avgBand(6, 10));
       customEnvPalette.ground.copy(avgBand(11, 16));
 
-      // Locate brightest upper-hemisphere pixel to align 3D shadow light with 360° sun/key!
       let maxLum = -1, bestX = 8, bestY = 3;
       for (let y = 0; y < 8; y++) {
         for (let x = 0; x < 32; x++) {
@@ -426,9 +425,9 @@
       diag.iblSource = 'off';
       return;
     }
-    if ((String(envName).startsWith('glb:') || String(envName).startsWith('splat:')) && capturedGlbPmremRT) {
+    if (String(envName).startsWith('glb:') && capturedGlbPmremRT) {
       scene.environment = capturedGlbPmremRT.texture;
-      if ('environmentIntensity' in scene) scene.environmentIntensity = 0.85;
+      if ('environmentIntensity' in scene) scene.environmentIntensity = 0.80;
       diag.iblActive = true;
       diag.iblSource = envName;
       return;
@@ -441,7 +440,7 @@
         custom360PmremRT = pmremGen.fromEquirectangular(tex360);
         tex360.mapping = prevMap;
         scene.environment = custom360PmremRT.texture;
-        if ('environmentIntensity' in scene) scene.environmentIntensity = 0.85;
+        if ('environmentIntensity' in scene) scene.environmentIntensity = 0.78;
         if (tex360.image) extractEquirectPaletteAndSun(tex360.image);
         diag.iblActive = true;
         diag.iblSource = envName;
@@ -570,15 +569,14 @@
   }
 
   // ====================================================================
-  // 3. REALISTIC 180m 360° SKY DOME (Ground Parallax + HDR Highlights!)
+  // 3. CLEAN NATURAL SKY DOME (True Natural 360° Brightness, No Ground Hack!)
   // ====================================================================
   const skyUniforms = {
     uTime: { value: 0 }, uProgress: { value: 1.0 }, uModeA: { value: 0 }, uModeB: { value: 0 },
     uIsAR: { value: 0.0 }, uRealism: { value: 1.0 }, uVRGrain: { value: 1.0 }, uApplyOutput: { value: 1.0 },
     uTex360A: { value: emptyTex }, uTex360B: { value: emptyTex }, uGlyphTex: { value: matrixGlyphTex },
     uSweepDir: { value: new THREE.Vector3(0.25, 0.92, 0.28).normalize() },
-    uEdgeColA: { value: new THREE.Color(0x00ff9d) }, uEdgeColB: { value: new THREE.Color(0x38bdf8) },
-    uHeadOffset: { value: new THREE.Vector3(0, 0, 0) }
+    uEdgeColA: { value: new THREE.Color(0x00ff9d) }, uEdgeColB: { value: new THREE.Color(0x38bdf8) }
   };
 
   const skyMat = new THREE.ShaderMaterial({
@@ -598,7 +596,7 @@
       'uniform float uTime; uniform float uProgress; uniform float uModeA; uniform float uModeB;',
       'uniform float uIsAR; uniform float uRealism; uniform float uVRGrain; uniform float uApplyOutput;',
       'uniform sampler2D uTex360A; uniform sampler2D uTex360B; uniform sampler2D uGlyphTex;',
-      'uniform vec3 uSweepDir; uniform vec3 uEdgeColA; uniform vec3 uEdgeColB; uniform vec3 uHeadOffset;',
+      'uniform vec3 uSweepDir; uniform vec3 uEdgeColA; uniform vec3 uEdgeColB;',
       'varying vec3 vDir;',
       'const float PI = 3.14159265359;',
 
@@ -641,26 +639,7 @@
       '  return vec4(baseVoid + (fg + mid + bg) * horizMask, 1.0);',
       '}',
 
-      // Floor-projected 6DoF ground parallax + HDR sunlight highlight lift for realistic 360° photos & videos!
-      'vec4 sample360Realistic(vec3 d, sampler2D tex360) {',
-      '  vec3 pd = d;',
-      '  if (d.y < -0.025) {',
-      '    float eyeH = max(0.35, uHeadOffset.y);',
-      '    float tFloor = eyeH / max(0.025, -d.y);',
-      '    if (tFloor < 18.0) {',
-      '      vec3 hit = vec3(uHeadOffset.x, 0.0, uHeadOffset.z) + d * tFloor;',
-      '      vec3 projDir = normalize(hit - vec3(0.0, 1.55, 0.0));',
-      '      float blend = smoothstep(-0.025, -0.22, d.y) * (1.0 - smoothstep(10.0, 18.0, tFloor));',
-      '      pd = normalize(mix(d, projDir, blend * 0.85));',
-      '    }',
-      '  }',
-      '  vec2 eqUv = vec2(atan(pd.z, pd.x) / (2.0 * PI) + 0.5, asin(clamp(pd.y, -1.0, 1.0)) / PI + 0.5);',
-      '  vec3 c = texture2D(tex360, eqUv).rgb;',
-      '  float lum = dot(c, vec3(0.299, 0.587, 0.114));',
-      '  c += c * smoothstep(0.62, 1.0, lum) * 0.65 * uRealism;',
-      '  return vec4(c, 1.0);',
-      '}',
-
+      // Pure natural equirectangular 360° sampling (neither darkened nor over-brightened!)
       'vec4 sampleEnv(float mode, vec3 d, sampler2D tex360) {',
       '  if (mode < 0.5) {',
       '    if (uIsAR > 0.5) return vec4(0.0, 0.0, 0.0, 0.0);',
@@ -672,7 +651,8 @@
       '    float grad = smoothstep(-0.15, 0.85, d.y);',
       '    return vec4(mix(vec3(0.68, 0.74, 0.82), vec3(0.88, 0.92, 0.97), grad), 1.0);',
       '  }',
-      '  return sample360Realistic(d, tex360);',
+      '  vec2 eqUv = vec2(atan(d.z, d.x) / (2.0 * PI) + 0.5, asin(clamp(d.y, -1.0, 1.0)) / PI + 0.5);',
+      '  return vec4(texture2D(tex360, eqUv).rgb, 1.0);',
       '}',
 
       'void main() {',
@@ -694,21 +674,22 @@
       '    outCol = vec4(blended.rgb + edgeGlow, max(blended.a, halo * 0.95));',
       '  }',
       '  if (outCol.a < 0.01) discard;',
-      '  if (uVRGrain > 0.5 && uRealism > 0.5) {',
+      '  if (uVRGrain > 0.5 && uRealism > 0.5 && uModeB < 2.5) {',
       '    vec2 cell = floor(gl_FragCoord.xy * 0.5);',
-      '    float g = (screenHash(cell + fract(uTime * 19.7) * 97.0) - 0.5) * 0.024;',
+      '    float g = (screenHash(cell + fract(uTime * 19.7) * 97.0) - 0.5) * 0.022;',
       '    outCol.rgb = max(vec3(0.0), outCol.rgb + vec3(g));',
       '  }',
       '  gl_FragColor = outCol;',
       '  if (uApplyOutput > 0.5) {',
+      '    if (uModeB < 2.5 || uProgress < 0.998) {',
       '#include <tonemapping_fragment>',
+      '    }',
       '#include <colorspace_fragment>',
       '  }',
       '}'
     ].join('\n')
   });
 
-  // Massive 180m sky sphere (must update camera.far if needed; index.html far=120 -> keep 95m safely inside far=120!)
   const skyDome = new THREE.Mesh(new THREE.SphereGeometry(95, 72, 48), skyMat);
   skyDome.name = 'APP_ENV_TRANSITION_DOME';
   skyDome.frustumCulled = false;
@@ -717,7 +698,7 @@
   scene.add(skyDome);
 
   // ====================================================================
-  // 4. OPAQUE FLOORS + GLB & GAUSSIAN SPLAT ENVIRONMENT CONTAINERS
+  // 4. REAL-FLOOR SHADOWS (XR Plane-Aware!) + OPAQUE STUDIO/MATRIX FLOORS
   // ====================================================================
   const envGroup = new THREE.Group();
   envGroup.name = 'APP_VISUAL_ENV_GROUP';
@@ -733,13 +714,39 @@
 
   const arFloor = new THREE.Mesh(
     new THREE.PlaneGeometry(42, 42),
-    new THREE.ShadowMaterial({ opacity: 0.42 })
+    new THREE.ShadowMaterial({ opacity: 0.42, depthWrite: false })
   );
   arFloor.rotation.x = -Math.PI / 2;
-  arFloor.position.y = -0.001;
+  arFloor.position.y = 0.0;
   arFloor.receiveShadow = true;
   arFloor.userData.skipRealism = true;
   envGroup.add(arFloor);
+
+  // Detects the real physical floor height from WebXR detected planes (`APP.planes`), falling back to 0.0!
+  function getRealFloorY(entX, entZ, maxObjY) {
+    let floorY = 0.0;
+    const planes = APP.planes;
+    if (planes && planes.length) {
+      let bestFloor = null;
+      let bestSupport = null;
+      for (let i = 0; i < planes.length; i++) {
+        const pl = planes[i];
+        if (!pl || pl.orientation !== 'horizontal') continue;
+        if (pl.semantic === 'floor') {
+          if (bestFloor === null || pl.pos.y < bestFloor) bestFloor = pl.pos.y;
+        }
+        if (typeof entX === 'number' && typeof entZ === 'number' && pl.box &&
+            entX >= pl.box.min.x && entX <= pl.box.max.x &&
+            entZ >= pl.box.min.z && entZ <= pl.box.max.z &&
+            pl.pos.y <= (typeof maxObjY === 'number' ? maxObjY + 0.08 : 10)) {
+          if (bestSupport === null || pl.pos.y > bestSupport) bestSupport = pl.pos.y;
+        }
+      }
+      if (bestSupport !== null) floorY = bestSupport;
+      else if (bestFloor !== null) floorY = bestFloor;
+    }
+    return floorY;
+  }
 
   function createTechFloorMaterial(opts) {
     const uniforms = {
@@ -887,7 +894,8 @@
 
   const tmpBox = new THREE.Box3(), tmpSize = new THREE.Vector3();
   function updateContactShadows() {
-    const showGroundShadows = realismEnabled && (matrixFloor.visible || studioFloor.visible || constructFloor.visible || arFloor.visible);
+    const is360 = String(currentEnv).startsWith('360:');
+    const showGroundShadows = realismEnabled && !is360 && (matrixFloor.visible || studioFloor.visible || constructFloor.visible || arFloor.visible);
     if (!showGroundShadows || !APP.entities) {
       for (let i = 0; i < contactShadowPool.length; i++) contactShadowPool[i].visible = false;
       diag.contactShadowsActive = 0;
@@ -910,11 +918,13 @@
         } else ent.meta._shadowFootprint = { sx: 0.45, sz: 0.45, localMinY: 0 };
       }
       const fp = ent.meta._shadowFootprint;
-      const hAbove = Math.max(0, ent.group.position.y + fp.localMinY * ent.group.scale.y);
+      const worldMinY = ent.group.position.y + fp.localMinY * ent.group.scale.y;
+      const realSurfY = getRealFloorY(ent.group.position.x, ent.group.position.z, worldMinY);
+      const hAbove = Math.max(0, worldMinY - realSurfY);
       if (hAbove > 1.6) continue;
       const disc = getContactShadowDisc(used++);
       const spread = 1.0 + hAbove * 0.55;
-      disc.position.set(ent.group.position.x, -0.001, ent.group.position.z);
+      disc.position.set(ent.group.position.x, realSurfY + 0.002, ent.group.position.z);
       disc.scale.set(fp.sx * ent.group.scale.x * spread, 1, fp.sz * ent.group.scale.z * spread);
       disc.material.opacity = (currentEnv === 'construct_gray' ? 0.34 : 0.50) * (1.0 - THREE.MathUtils.smoothstep(hAbove, 0.0, 1.45));
       disc.visible = true;
@@ -1082,17 +1092,17 @@
       coreDir.shadow.camera.updateProjectionMatrix();
     }
 
-    const isCustom = String(envName).startsWith('360:') || String(envName).startsWith('glb:') || String(envName).startsWith('splat:');
+    const isCustom = String(envName).startsWith('360:') || String(envName).startsWith('glb:');
     if (isCustom && customEnvPalette.active) {
       if (coreHemi) {
         coreHemi.color.copy(customEnvPalette.sky).lerp(new THREE.Color(0xffffff), 0.35);
         coreHemi.groundColor.copy(customEnvPalette.ground);
         coreHemi.intensity = 0.76;
       }
-      if (coreDir) { coreDir.color.copy(customEnvPalette.key); coreDir.intensity = 1.50; }
-      skyFillDir.color.copy(customEnvPalette.sky); skyFillDir.intensity = 0.52;
-      rimDir.color.copy(customEnvPalette.rim); rimDir.intensity = 0.95;
-      groundBounceDir.color.copy(customEnvPalette.ground); groundBounceDir.intensity = 0.48;
+      if (coreDir) { coreDir.color.copy(customEnvPalette.key); coreDir.intensity = 1.45; }
+      skyFillDir.color.copy(customEnvPalette.sky); skyFillDir.intensity = 0.50;
+      rimDir.color.copy(customEnvPalette.rim); rimDir.intensity = 0.90;
+      groundBounceDir.color.copy(customEnvPalette.ground); groundBounceDir.intensity = 0.46;
       floorBouncePt.intensity = 0.0;
     } else if (envName === 'matrix_black') {
       if (coreHemi) { coreHemi.color.setHex(0xdbeafe); coreHemi.groundColor.setHex(0x10442e); coreHemi.intensity = 0.56; }
@@ -1177,7 +1187,7 @@
     const prevKey = typeof mat.customProgramCacheKey === 'function' ? mat.customProgramCacheKey() : '';
 
     mat.customProgramCacheKey = function () {
-      return (prevKey ? prevKey + '|' : '') + 'wxr_photo_realism_v12_' + (isStd ? 'std' : 'lit');
+      return (prevKey ? prevKey + '|' : '') + 'wxr_photo_realism_v13_' + (isStd ? 'std' : 'lit');
     };
 
     mat.onBeforeCompile = function (shader, r) {
@@ -1374,6 +1384,7 @@
     while (cur) {
       if (cur === envGroup || cur === matrixAtmoGroup || cur === localCloudsGroup || cur === genGroup || cur === contactShadowGroup || cur === splatEnvContainer) return true;
       if (cur.userData && cur.userData.skipRealism) return true;
+      if (cur.isSplatMesh || cur.isSparkRenderer) return true;
       cur = cur.parent;
     }
     return false;
@@ -1383,6 +1394,7 @@
     if (!root) return;
     if (entHint && entHint.category === 'gaussian_splat') return;
     const isMediaPlane = Boolean(entHint && (entHint.category === 'asset_image' || entHint.category === 'asset_video' || entHint.isStroke));
+    const isEnvGlb = Boolean(entHint && entHint.category === 'env_glb');
     root.traverse((obj) => {
       if (!obj.isMesh || !obj.material) return;
       if (isProtectedHierarchy(obj)) return;
@@ -1390,7 +1402,8 @@
 
       const allowUnlitUpgrade = Boolean(entHint && !isMediaPlane && !obj.userData?.keepBasic);
       if (realismEnabled && obj.geometry && !isMediaPlane) {
-        obj.castShadow = true;
+        // Static GLB environments receive shadows without re-rendering 200 environment meshes into the shadow map!
+        obj.castShadow = !isEnvGlb;
         obj.receiveShadow = true;
       }
       const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
@@ -1408,17 +1421,25 @@
     if (APP.entities) {
       for (let i = 0; i < APP.entities.length; i++) {
         const ent = APP.entities[i];
-        if (ent && ent.group) patchHierarchyMaterials(ent.group, ent);
+        if (ent && ent.group && !ent.meta?._matPatched) {
+          patchHierarchyMaterials(ent.group, ent);
+          if (ent.meta) ent.meta._matPatched = true;
+        }
       }
     }
-    patchHierarchyMaterials(glbEnvContainer, { category: 'env_glb' });
-    patchHierarchyMaterials(scene, null);
+    for (let i = 0; i < scene.children.length; i++) {
+      const ch = scene.children[i];
+      if (!ch || ch === envGroup || ch === glbEnvContainer || ch === splatEnvContainer || ch.userData?.skipRealism || ch.userData?._realismScanned) continue;
+      patchHierarchyMaterials(ch, null);
+      ch.userData._realismScanned = true;
+    }
   }
 
   // ====================================================================
-  // 8. WEBXR-ONLY PER-EYE OPTICAL MOTION BLUR + DEPTH BLUR
-  //    (Desktop runs at zero FBO overhead; WebXR runs lean 5-tap DOF +
-  //     3-tap Shutter Motion Blur + CMOS Grain!)
+  // 8. WEBXR-ONLY PER-EYE OPTICAL MOTION BLUR + DEPTH BLUR (FIXED!)
+  //    Fixes: `xrPostMat.uniformsNeedUpdate = true` inside `onBeforeRender`,
+  //    `cameraAutoUpdate = false` + `targetCam` so `xrCam` never resets,
+  //    and visible 7-tap golden-angle DOF + 5-tap shutter motion blur!
   // ====================================================================
   let canHalfFloat = false;
   let hasDepthTex = false;
@@ -1437,7 +1458,7 @@
     enabled: true,
     dofEnabled: true,
     motionBlurEnabled: true,
-    qualityScale: 0.72,
+    qualityScale: 0.75,
     focusDist: 1.35,
     targetFocusDist: 1.35,
     lastFocusRayTime: 0,
@@ -1449,7 +1470,7 @@
   };
 
   let xrEyeRT = [null, null];
-  let postCamXR = null, postSceneXR = null, postQuadXR = null, xrPostMat = null;
+  let postSceneXR = null, postQuadXR = null, xrPostMat = null;
   const xrEyeParams = [
     { rt: null, hasDepth: false, projA: -1.0005, projB: -0.06 },
     { rt: null, hasDepth: false, projA: -1.0005, projB: -0.06 }
@@ -1457,7 +1478,6 @@
 
   function initXRPostResources() {
     if (postSceneXR) return;
-    postCamXR = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
     postSceneXR = new THREE.Scene();
 
     xrPostMat = new THREE.ShaderMaterial({
@@ -1465,7 +1485,7 @@
       uniforms: {
         tScene: { value: emptyTex }, tDepth: { value: emptyTex },
         uTexel: { value: new THREE.Vector2(1 / 1024, 1 / 1024) },
-        uTime: { value: 0 }, uExposure: { value: 1.06 },
+        uTime: { value: 0 }, uExposure: { value: 1.05 },
         uHasDepth: { value: 0.0 }, uDofEnabled: { value: 1.0 }, uIsAR: { value: 0.0 },
         uProjA: { value: -1.0005 }, uProjB: { value: -0.06 },
         uFocusDist: { value: 1.35 }, uMotionVec: { value: new THREE.Vector2(0, 0) },
@@ -1488,9 +1508,9 @@
         '  return clamp(uProjB / denom, 0.03, 120.0);',
         '}',
         'float computeCoC(float d){',
-        '  float nearZone = clamp((uFocusDist * 0.82 - d) / max(0.16, uFocusDist * 0.36), 0.0, 1.0);',
-        '  float farZone = clamp((d - uFocusDist * 1.10) / max(0.35, uFocusDist * 0.65), 0.0, 1.0);',
-        '  return max(nearZone * 0.95, pow(farZone, 0.72));',
+        '  float nearZone = clamp((uFocusDist * 0.85 - d) / max(0.14, uFocusDist * 0.34), 0.0, 1.0);',
+        '  float farZone = clamp((d - uFocusDist * 1.08) / max(0.32, uFocusDist * 0.58), 0.0, 1.0);',
+        '  return max(nearZone * 0.96, pow(farZone, 0.68));',
         '}',
         'vec3 agxApprox(vec3 val){',
         '  const mat3 agxMat = mat3(0.842479,0.042328,0.042376, 0.078434,0.878469,0.078434, 0.079224,0.079166,0.879143);',
@@ -1501,33 +1521,38 @@
 
         'void main(){',
         '  vec4 colA = texture2D(tScene, vUv);',
-        // Lean 5-Tap Golden Depth Blur (skipped completely for sharp focal-plane pixels!)
+
+        // 7-Tap Golden Bokeh Depth Blur inside WebXR (skipped on sharp focus subject!)
         '  if (uHasDepth > 0.5 && uDofEnabled > 0.5) {',
         '    float centerDepth = getViewDist(vUv);',
         '    float coc = computeCoC(centerDepth);',
-        '    if (coc > 0.025) {',
-        '      vec2 stepUv = uTexel * (12.5 * coc * uDofStrength);',
+        '    if (coc > 0.02) {',
+        '      vec2 stepUv = uTexel * (16.5 * coc * uDofStrength);',
         '      float rot = randHash(gl_FragCoord.xy) * 6.283185;',
         '      vec4 acc = colA;',
         '      float wSum = 1.0;',
-        '      for (int i = 1; i <= 4; i++) {',
-        '        float ang = float(i) * 1.570796 + rot;',
-        '        vec2 tapUv = clamp(vUv + vec2(cos(ang), sin(ang)) * stepUv * (0.5 + 0.15 * float(i)), 0.002, 0.998);',
+        '      for (int i = 1; i <= 6; i++) {',
+        '        float fi = float(i);',
+        '        float rad = sqrt(fi / 6.0);',
+        '        float ang = fi * 2.399963 + rot;',
+        '        vec2 tapUv = clamp(vUv + vec2(cos(ang), sin(ang)) * rad * stepUv, 0.002, 0.998);',
         '        float tapD = getViewDist(tapUv);',
         '        float bgMask = (tapD >= centerDepth - 0.14) ? 1.0 : clamp(computeCoC(tapD) * 2.0, 0.15, 1.0);',
         '        acc += texture2D(tScene, tapUv) * bgMask;',
         '        wSum += bgMask;',
         '      }',
-        '      colA = mix(colA, acc / wSum, smoothstep(0.025, 0.30, coc));',
+        '      colA = mix(colA, acc / wSum, smoothstep(0.02, 0.28, coc));',
         '    }',
         '  }',
 
-        // Lean 3-Tap Directional Shutter Motion Blur (skipped when head is still!)
+        // 5-Tap Directional Shutter Motion Blur inside WebXR
         '  float mLen = length(uMotionVec);',
-        '  if (mLen > 0.0006) {',
-        '    vec4 mAcc = colA * 0.44;',
-        '    mAcc += texture2D(tScene, clamp(vUv + uMotionVec * 0.55, 0.002, 0.998)) * 0.28;',
-        '    mAcc += texture2D(tScene, clamp(vUv - uMotionVec * 0.55, 0.002, 0.998)) * 0.28;',
+        '  if (mLen > 0.0005) {',
+        '    vec4 mAcc = colA * 0.30;',
+        '    mAcc += texture2D(tScene, clamp(vUv + uMotionVec * 0.42, 0.002, 0.998)) * 0.22;',
+        '    mAcc += texture2D(tScene, clamp(vUv - uMotionVec * 0.42, 0.002, 0.998)) * 0.22;',
+        '    mAcc += texture2D(tScene, clamp(vUv + uMotionVec * 0.88, 0.002, 0.998)) * 0.13;',
+        '    mAcc += texture2D(tScene, clamp(vUv - uMotionVec * 0.88, 0.002, 0.998)) * 0.13;',
         '    colA = mAcc;',
         '  }',
 
@@ -1537,7 +1562,7 @@
         '  float lum = dot(graded, vec3(0.299, 0.587, 0.114));',
         '  vec2 gCell = floor(gl_FragCoord.xy * 0.5);',
         '  float gSeed = randHash(gCell + fract(uTime * 17.3) * 100.0) - 0.5;',
-        '  float grainAmp = mix(0.030, 0.010, clamp(lum * 1.35, 0.0, 1.0)) * uGrainScale;',
+        '  float grainAmp = mix(0.028, 0.009, clamp(lum * 1.35, 0.0, 1.0)) * uGrainScale;',
         '  graded += vec3(gSeed * grainAmp);',
 
         '  float outAlpha = (uIsAR > 0.5) ? clamp(colA.a, 0.0, 1.0) : 1.0;',
@@ -1605,6 +1630,7 @@
         if (cams.length >= 1 && cams[0]) {
           xrPostState.insideRender = true;
           const prevXR = renderer.xr.enabled;
+          const prevAutoUpdate = renderer.xr.cameraAutoUpdate;
           const prevAutoClear = renderer.autoClear;
           const prevTM = renderer.toneMapping;
 
@@ -1616,7 +1642,11 @@
             const eyeCount = Math.min(2, cams.length);
             diag.xrCamerasCount = cams.length;
 
-            // Disable inline shader grain during XR FBO render since xrPostMat applies grain once at the end
+            // Sort splats ONCE per frame before rendering left/right eye targets!
+            if (sparkRendererRef && typeof sparkRendererRef.update === 'function') {
+              try { sparkRendererRef.update({ scene }); } catch (_) {}
+            }
+
             globalRealismUniforms.uVRGrain.value = 0.0;
             skyUniforms.uVRGrain.value = 0.0;
             matrixDeck.uniforms.uVRGrain.value = 0.0;
@@ -1659,21 +1689,25 @@
               cu.uIsAR.value = inAR ? 1.0 : 0.0;
               cu.uTexel.value.set(1 / ep.rt.width, 1 / ep.rt.height);
               cu.uTime.value = performance.now() * 0.001;
-              cu.uExposure.value = currentEnv === 'construct_gray' ? 0.96 : (currentEnv === 'matrix_black' ? 1.08 : 1.05);
+              cu.uExposure.value = currentEnv === 'construct_gray' ? 0.96 : (currentEnv === 'matrix_black' ? 1.08 : 1.04);
               cu.uProjA.value = ep.projA;
               cu.uProjB.value = ep.projB;
               cu.uFocusDist.value = xrPostState.focusDist;
               cu.uMotionVec.value.copy(xrPostState.motionBlurEnabled ? xrPostState.motionVec : tmpSizeVec.set(0, 0));
               cu.uDofStrength.value = TUNE.xrDofStrength;
               cu.uGrainScale.value = TUNE.grainScale;
+              // CRITICAL THREE.JS FIX: forces WebGLRenderer to re-upload swapped eye textures/uniforms in onBeforeRender!
+              xrPostMat.uniformsNeedUpdate = true;
               eyesDrawnThisFrame++;
             };
 
             renderer.toneMapping = prevTM;
             renderer.autoClear = prevAutoClear;
+            renderer.xr.cameraAutoUpdate = false;
             renderer.xr.enabled = prevXR;
             renderer.setRenderTarget(null);
-            origRendererState.renderFn.call(renderer, postSceneXR, postCamXR);
+            // Pass targetCam (not an unused OrthographicCamera) so xrCam stays untouched!
+            origRendererState.renderFn.call(renderer, postSceneXR, targetCam);
 
             diag.xrPostEyesDrawn = eyesDrawnThisFrame;
             diag.postMode = inAR ? 'xr_ar_per_eye_fbo' : 'xr_vr_per_eye_fbo';
@@ -1685,6 +1719,7 @@
             diag.lastError = 'XRPost: ' + err.message;
           } finally {
             if (postQuadXR) postQuadXR.onBeforeRender = noop;
+            renderer.xr.cameraAutoUpdate = prevAutoUpdate;
             renderer.autoClear = prevAutoClear;
             renderer.toneMapping = prevTM;
             renderer.xr.enabled = prevXR;
@@ -1694,7 +1729,7 @@
         }
       }
 
-      // 2) FAST NATIVE DESKTOP / BROWSER RENDER (Zero FBO Overhead + Inline CMOS Grain + AgX!)
+      // 2) FAST NATIVE DESKTOP / BROWSER RENDER (Zero FBO Lag + Native Grain + AgX!)
       const gVal = realismEnabled ? 1.0 : 0.0;
       globalRealismUniforms.uVRGrain.value = gVal;
       skyUniforms.uVRGrain.value = gVal;
@@ -1711,10 +1746,11 @@
   }
 
   // ====================================================================
-  // 9. GAUSSIAN SPLAT LOADER (.PLY / .SPZ / .SOG / .SPLAT via Spark + Worker)
+  // 9. SMOOTH GAUSSIAN SPLAT LOADER (.PLY / .SPZ / .SOG / .SPLAT)
   // ====================================================================
   let sparkModPromise = null;
   let sparkRendererRef = null;
+  const isMobileLike = /Quest|Android|Mobile|Oculus/i.test(navigator.userAgent || '');
 
   async function ensureSparkEngine() {
     if (!sparkModPromise) {
@@ -1725,7 +1761,10 @@
     if (!sparkRendererRef && SPARK.SparkRenderer && renderer) {
       sparkRendererRef = new SPARK.SparkRenderer({
         renderer,
-        maxStdDev: Math.sqrt(5.0),
+        // Tight splat cutoff & pixel radius cap prevent overdraw lag on dense .ply/.spz/.sog scenes!
+        maxStdDev: Math.sqrt(3.2),
+        minAlpha: 0.03,
+        maxPixelRadius: isMobileLike ? 128 : 220,
         preUpdate: !(renderer.xr && renderer.xr.isPresenting)
       });
       sparkRendererRef.userData.skipRealism = true;
@@ -1752,18 +1791,15 @@
     geo.computeVertexNormals();
     const hasColors = Boolean(geo.attributes.color);
     if (geo.index) {
-      const mat = new THREE.MeshStandardMaterial({ vertexColors: hasColors, roughness: 0.72, metalness: 0.05 });
-      return new THREE.Mesh(geo, mat);
+      return new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: hasColors, roughness: 0.72, metalness: 0.05 }));
     }
-    const mat = new THREE.PointsMaterial({ size: 0.015, vertexColors: hasColors, color: hasColors ? 0xffffff : 0x94a3b8 });
-    return new THREE.Points(geo, mat);
+    return new THREE.Points(geo, new THREE.PointsMaterial({ size: 0.015, vertexColors: hasColors, color: hasColors ? 0xffffff : 0x94a3b8 }));
   }
 
-  async function loadGaussianOrPLY(nameOrUrl, asEnvironment = false) {
+  async function loadGaussianOrPLY(nameOrUrl) {
     let url = String(nameOrUrl || '').trim();
     const low = url.toLowerCase();
-    const isDirect = /^(https?:|blob:|data:|\.\/)/i.test(url);
-    if (!isDirect) {
+    if (!/^(https?:|blob:|data:|\.\/)/i.test(url)) {
       const resolved = await resolveAssetUrl(url, ['spz', 'sog', 'ply', 'splat', 'ksplat', 'zip'], APP.importedSplats);
       if (!resolved) return { ok: false, error: `Splat/PLY "${nameOrUrl}" not found in /assets/ or imported splats.` };
       url = resolved;
@@ -1784,7 +1820,6 @@
       const splat = new SPARK.SplatMesh({ url });
       if (splat.initialized) await splat.initialized;
 
-      // .ply and .splat commonly use OpenCV (+Y down) coordinates; .spz and .sog are +Y up
       const extHint = (low + ' ' + url.toLowerCase());
       if (/\.ply\b|\.splat\b|\.ksplat\b/.test(extHint) && !/\.spz\b|\.sog\b/.test(extHint)) {
         splat.quaternion.set(1, 0, 0, 0);
@@ -1805,7 +1840,7 @@
   }
 
   async function spawnGaussianSplat(nameOrUrl, opts = {}) {
-    const res = await loadGaussianOrPLY(nameOrUrl, false);
+    const res = await loadGaussianOrPLY(nameOrUrl);
     if (!res.ok) return res;
 
     const grp = res.group;
@@ -1815,8 +1850,7 @@
       const size = new THREE.Vector3(), center = new THREE.Vector3();
       box.getSize(size); box.getCenter(center);
       const maxDim = Math.max(size.x, size.y, size.z) || 1;
-      const targetSize = opts.targetSize || 1.25;
-      grp.scale.multiplyScalar(targetSize / maxDim);
+      grp.scale.multiplyScalar((opts.targetSize || 1.25) / maxDim);
       grp.updateMatrixWorld(true);
       const b2 = new THREE.Box3().setFromObject(grp);
       b2.getCenter(center);
@@ -1879,65 +1913,72 @@
     if (capturedGlbPmremRT) { capturedGlbPmremRT.dispose(); capturedGlbPmremRT = null; }
   }
 
-  function captureEnvironmentCubemapIBL(envRoot) {
+  function captureGLBEnvironmentIBL(envRoot) {
     if (!renderer || !pmremGen || !origRendererState) return;
-    try {
-      if (!envCubeRT) {
-        envCubeRT = new THREE.WebGLCubeRenderTarget(128, {
-          generateMipmaps: true,
-          minFilter: THREE.LinearMipmapLinearFilter,
-          type: canHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType
-        });
-        envCubeCam = new THREE.CubeCamera(0.1, 80, envCubeRT);
-        scene.add(envCubeCam);
-      }
+    // Defer lightweight 64x64 cubemap capture by 1 frame so loading never freezes the main thread!
+    requestAnimationFrame(() => {
+      try {
+        if (!envRoot.children.length) return;
+        if (!envCubeRT) {
+          envCubeRT = new THREE.WebGLCubeRenderTarget(64, {
+            generateMipmaps: true,
+            minFilter: THREE.LinearMipmapLinearFilter,
+            type: canHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType
+          });
+          envCubeCam = new THREE.CubeCamera(0.1, 80, envCubeRT);
+          scene.add(envCubeCam);
+        }
 
-      let r = 0, g = 0, b = 0, cnt = 0;
-      envRoot.traverse((obj) => {
-        if (obj.isMesh && obj.material) {
-          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-          for (const m of mats) {
-            if (m && m.color) { r += m.color.r; g += m.color.g; b += m.color.b; cnt++; }
+        let r = 0, g = 0, b = 0, cnt = 0;
+        envRoot.traverse((obj) => {
+          if (obj.isMesh && obj.material) {
+            const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+            for (const m of mats) {
+              if (m && m.color) { r += m.color.r; g += m.color.g; b += m.color.b; cnt++; }
+            }
+          }
+        });
+        if (cnt > 0) {
+          customEnvPalette.ground.setRGB(r / cnt, g / cnt, b / cnt);
+          customEnvPalette.horizon.copy(customEnvPalette.ground).lerp(new THREE.Color(0xcbd5e1), 0.45);
+          customEnvPalette.sky.copy(customEnvPalette.horizon).lerp(new THREE.Color(0xffffff), 0.35);
+          customEnvPalette.key.copy(customEnvPalette.sky).lerp(new THREE.Color(0xfffaf0), 0.45);
+          customEnvPalette.rim.copy(customEnvPalette.horizon).lerp(new THREE.Color(0xffffff), 0.30);
+          customEnvPalette.active = true;
+        }
+
+        const hiddenEnts = [];
+        if (APP.entities) {
+          for (const ent of APP.entities) {
+            if (ent?.group && ent.group.visible) { ent.group.visible = false; hiddenEnts.push(ent.group); }
           }
         }
-      });
-      if (cnt > 0) {
-        customEnvPalette.ground.setRGB(r / cnt, g / cnt, b / cnt);
-        customEnvPalette.horizon.copy(customEnvPalette.ground).lerp(new THREE.Color(0xcbd5e1), 0.45);
-        customEnvPalette.sky.copy(customEnvPalette.horizon).lerp(new THREE.Color(0xffffff), 0.35);
-        customEnvPalette.key.copy(customEnvPalette.sky).lerp(new THREE.Color(0xfffaf0), 0.45);
-        customEnvPalette.rim.copy(customEnvPalette.horizon).lerp(new THREE.Color(0xffffff), 0.30);
-        customEnvPalette.active = true;
+        const prevGenVis = genGroup.visible; genGroup.visible = false;
+        const prevXR = renderer.xr ? renderer.xr.enabled : false;
+        const prevRT = renderer.getRenderTarget();
+
+        xrPostState.insideRender = true;
+        if (renderer.xr) renderer.xr.enabled = false;
+        const hp = APP.headPos || new THREE.Vector3(0, 1.5, 0);
+        envCubeCam.position.set(hp.x, Math.max(1.2, hp.y), hp.z);
+        envCubeCam.update(renderer, scene);
+
+        if (capturedGlbPmremRT) capturedGlbPmremRT.dispose();
+        capturedGlbPmremRT = pmremGen.fromCubemap(envCubeRT.texture);
+
+        renderer.setRenderTarget(prevRT);
+        if (renderer.xr) renderer.xr.enabled = prevXR;
+        xrPostState.insideRender = false;
+        genGroup.visible = prevGenVis;
+        for (const gObj of hiddenEnts) gObj.visible = true;
+
+        applyEnvironmentIBL(currentEnv, null);
+        syncFloorVisibility(1.0);
+      } catch (err) {
+        xrPostState.insideRender = false;
+        console.warn('[VisualRealism] GLB cubemap IBL warning:', err);
       }
-
-      const hiddenEnts = [];
-      if (APP.entities) {
-        for (const ent of APP.entities) {
-          if (ent?.group && ent.group.visible) { ent.group.visible = false; hiddenEnts.push(ent.group); }
-        }
-      }
-      const prevGenVis = genGroup.visible; genGroup.visible = false;
-      const prevXR = renderer.xr ? renderer.xr.enabled : false;
-      const prevRT = renderer.getRenderTarget();
-
-      xrPostState.insideRender = true;
-      if (renderer.xr) renderer.xr.enabled = false;
-      const hp = APP.headPos || new THREE.Vector3(0, 1.5, 0);
-      envCubeCam.position.set(hp.x, Math.max(1.2, hp.y), hp.z);
-      envCubeCam.update(renderer, scene);
-
-      if (capturedGlbPmremRT) capturedGlbPmremRT.dispose();
-      capturedGlbPmremRT = pmremGen.fromCubemap(envCubeRT.texture);
-
-      renderer.setRenderTarget(prevRT);
-      if (renderer.xr) renderer.xr.enabled = prevXR;
-      xrPostState.insideRender = false;
-      genGroup.visible = prevGenVis;
-      for (const g of hiddenEnts) g.visible = true;
-    } catch (err) {
-      xrPostState.insideRender = false;
-      console.warn('[VisualRealism] Environment cubemap IBL warning:', err);
-    }
+    });
   }
 
   function envNameToShaderMode(name) {
@@ -1950,12 +1991,14 @@
   function syncFloorVisibility(progress) {
     const inAR = APP.xrMode === 'ar' || !!APP.isAR;
     const is3DEnv = String(currentEnv).startsWith('glb:') || String(currentEnv).startsWith('splat:');
+    const is360 = String(currentEnv).startsWith('360:');
     skyUniforms.uIsAR.value = inAR ? 1.0 : 0.0;
     scene.background = null;
     if (renderer) renderer.setClearAlpha(inAR ? 0 : 1);
 
     skyDome.visible = is3DEnv || !(currentEnv === 'default' && inAR && !envTransition.active);
-    arFloor.visible = (!is3DEnv && ((currentEnv === 'default' && inAR) || String(currentEnv).startsWith('360:')));
+    // Only enable AR ShadowMaterial on the real physical floor (NOT floating in 360°!)
+    arFloor.visible = (!is3DEnv && !is360 && currentEnv === 'default' && inAR);
 
     const showStudio = !is3DEnv && currentEnv === 'default' && !inAR;
     studioFloor.visible = showStudio;
@@ -1982,11 +2025,11 @@
     shaftUniforms.uOpacity.value = progress;
     moteUniforms.uOpacity.value = progress;
 
-    if ((String(currentEnv).startsWith('360:') || is3DEnv) && customEnvPalette.active) {
+    if ((is360 || String(currentEnv).startsWith('glb:')) && customEnvPalette.active) {
       globalRealismUniforms.uEnvBounceCol.value.copy(customEnvPalette.ground);
       globalRealismUniforms.uEnvRimCol.value.copy(customEnvPalette.rim);
-      globalRealismUniforms.uBounceStrength.value = 0.65;
-      globalRealismUniforms.uRimStrength.value = 0.25;
+      globalRealismUniforms.uBounceStrength.value = 0.60;
+      globalRealismUniforms.uRimStrength.value = 0.22;
     } else if (showMatrix) {
       globalRealismUniforms.uEnvBounceCol.value.setHex(0x10ef84);
       globalRealismUniforms.uEnvRimCol.value.setHex(0x5effb8);
@@ -2162,10 +2205,7 @@
       diag.activeGLBEnv = currentGLBEnvName;
 
       syncFloorVisibility(1.0);
-      captureEnvironmentCubemapIBL(glbEnvContainer);
-      applyEnvironmentIBL(currentEnv, null);
-      syncFloorVisibility(1.0);
-
+      captureGLBEnvironmentIBL(glbEnvContainer);
       APP.emit?.('visual:env_changed', currentEnv);
       APP.toolbar?.syncState?.();
       updateEnvPickerUI();
@@ -2179,7 +2219,7 @@
   }
 
   async function setSplatEnvironment(nameOrUrl) {
-    const res = await loadGaussianOrPLY(nameOrUrl, true);
+    const res = await loadGaussianOrPLY(nameOrUrl);
     if (!res.ok) return res;
 
     disposeActive360Video();
@@ -2207,9 +2247,9 @@
     APP.activeEnv = currentEnv;
     diag.activeSplatEnv = currentSplatEnvName;
 
-    syncFloorVisibility(1.0);
-    captureEnvironmentCubemapIBL(splatEnvContainer);
-    applyEnvironmentIBL(currentEnv, null);
+    // Zero synchronous CubeCamera freeze on Gaussian splats — use clean neutral IBL!
+    customEnvPalette.active = false;
+    applyEnvironmentIBL('default', null);
     syncFloorVisibility(1.0);
 
     APP.emit?.('visual:env_changed', currentEnv);
@@ -2252,7 +2292,6 @@
     return setEnvironment(ENV_MODES[(idx + 1) % ENV_MODES.length]);
   }
 
-  // Scan repo /assets/ for .ply, .spz, .sog, .splat, .ksplat as well as .glb/.mp4/.jpg
   async function scanExtendedRepoAssets() {
     try { await APP.scanRepoAssets?.(); } catch (_) {}
     if (APP.repo?.owner && APP.repo?.name) {
@@ -2279,7 +2318,6 @@
     }
   }
 
-  // Hook APP.spawnAsset so `.ply` / `.spz` / `.sog` / `.splat` spawn seamlessly via core commands too
   const origSpawnAsset = APP.spawnAsset;
   if (typeof origSpawnAsset === 'function' && !origSpawnAsset._splatWrapped) {
     const wrappedSpawn = async function (queryName, opts) {
@@ -2301,7 +2339,81 @@
   }
 
   // ====================================================================
-  // 11. REALISM TOGGLE + ASSET ENVIRONMENT / SPLAT PICKER UI
+  // 11. JOYSTICK RESIZE + TWO-HAND PINCH-TO-SCALE GESTURE
+  // ====================================================================
+  const twoHandScaleState = { active: false, target: null, startDist: 0.25, startScale: 1.0 };
+  const tmpScalePos = new THREE.Vector3();
+
+  function findHeldEntity(key, hand) {
+    if (hand?.heldEntity) return hand.heldEntity;
+    if (hand?.grabbed?.group) return hand.grabbed;
+    for (const ent of APP.entities || []) {
+      if (!ent || !ent.group?.parent) continue;
+      if (ent.heldBy === hand || ent.heldBy === key || ent.attachedHandKey === key) return ent;
+    }
+    return null;
+  }
+
+  function stepObjectScaling(dt) {
+    const hands = APP.hands || {};
+    const hL = hands.left, hR = hands.right;
+
+    // A) Two-Hand Pinch & Move Apart/Together -> Proportional Model Resize!
+    const lPinch = Boolean(hL && hL.active && (hL.pinching || hL.trigger));
+    const rPinch = Boolean(hR && hR.active && (hR.pinching || hR.trigger));
+    if (lPinch && rPinch && hL.pos && hR.pos) {
+      const curDist = Math.max(0.05, hL.pos.distanceTo(hR.pos));
+      if (!twoHandScaleState.active) {
+        let target = findHeldEntity('right', hR) || findHeldEntity('left', hL);
+        if (!target && APP.entities?.length) {
+          // Pick closest grabbable entity near the midpoint between both hands
+          const mid = tmpScalePos.addVectors(hL.pos, hR.pos).multiplyScalar(0.5);
+          let bestD = 0.85;
+          for (const ent of APP.entities) {
+            if (!ent || !ent.grabbable || !ent.group?.parent) continue;
+            const d = ent.group.position.distanceTo(mid);
+            if (d < bestD) { bestD = d; target = ent; }
+          }
+        }
+        if (target) {
+          twoHandScaleState.active = true;
+          twoHandScaleState.target = target;
+          twoHandScaleState.startDist = curDist;
+          twoHandScaleState.startScale = target.group.scale.x;
+        }
+      } else if (twoHandScaleState.target && twoHandScaleState.target.group?.parent) {
+        const ratio = curDist / Math.max(0.05, twoHandScaleState.startDist);
+        const nextScale = THREE.MathUtils.clamp(twoHandScaleState.startScale * ratio, 0.04, 12.0);
+        twoHandScaleState.target.group.scale.setScalar(nextScale);
+        if (twoHandScaleState.target.meta) {
+          twoHandScaleState.target.meta._shadowFootprint = null;
+          twoHandScaleState.target.meta._giRadius = null;
+        }
+      }
+      return;
+    } else {
+      twoHandScaleState.active = false;
+      twoHandScaleState.target = null;
+    }
+
+    // B) Controller Joystick Left/Right while Grabbing -> Smoothly Shrink / Grow Grabbed Model!
+    for (const [key, hand] of Object.entries(hands)) {
+      if (!hand || !hand.active) continue;
+      const axes = hand.gamepad?.axes;
+      if (!axes || !axes.length) continue;
+      const axX = axes.length >= 4 ? Number(axes[2] || 0) : Number(axes[0] || 0);
+      if (Math.abs(axX) < 0.18) continue;
+      const held = findHeldEntity(key, hand);
+      if (!held || !held.group) continue;
+      const mult = Math.exp(axX * 1.45 * dt);
+      const nextScale = THREE.MathUtils.clamp(held.group.scale.x * mult, 0.04, 12.0);
+      held.group.scale.setScalar(nextScale);
+      if (held.meta) { held.meta._shadowFootprint = null; held.meta._giRadius = null; }
+    }
+  }
+
+  // ====================================================================
+  // 12. REALISM TOGGLE + ASSET ENVIRONMENT / SPLAT PICKER UI
   // ====================================================================
   let realismBtn = null, envBtn = null, envMenu = null;
 
@@ -2547,7 +2659,7 @@
   function setSmokeClouds(enabled) { smokeEnabled = Boolean(enabled); syncFloorVisibility(envTransition.active ? skyUniforms.uProgress.value : 1.0); return smokeEnabled; }
 
   // ====================================================================
-  // 12. LIVE AI GENERATION HOLOGRAM CAGE
+  // 13. LIVE AI GENERATION HOLOGRAM CAGE & MATRIX DISSOLVE SHADER
   // ====================================================================
   const genGroup = new THREE.Group(); genGroup.name = 'APP_AI_GEN_HOLOGRAM'; genGroup.visible = false; scene.add(genGroup);
   const genOuterMesh = new THREE.Mesh(new THREE.IcosahedronGeometry(0.32, 1), new THREE.MeshBasicMaterial({ color: 0x00f0b4, wireframe: true, transparent: true, opacity: 0.42 }));
@@ -2583,9 +2695,6 @@
     if (genCount === 0) { genActive = false; genGroup.visible = false; APP.bot?.onGenerationState?.(false); }
   }
 
-  // ====================================================================
-  // 13. MATRIX CODE RECONSTRUCTION / DISSOLVE SHADER & SCANNERS
-  // ====================================================================
   function patchMaterialWithMatrixShader(mat) {
     if (!mat || typeof mat.onBeforeCompile !== 'function') return null;
     if (mat.userData && mat.userData.proMatrixUniforms) return mat.userData.proMatrixUniforms;
@@ -2596,7 +2705,7 @@
     };
     const prevCompile = mat.onBeforeCompile;
     const prevKey = typeof mat.customProgramCacheKey === 'function' ? mat.customProgramCacheKey() : '';
-    mat.customProgramCacheKey = function () { return (prevKey ? prevKey + '|' : '') + 'wxr_pro_matrix_v12'; };
+    mat.customProgramCacheKey = function () { return (prevKey ? prevKey + '|' : '') + 'wxr_pro_matrix_v13'; };
     mat.onBeforeCompile = function (shader, r) {
       if (prevCompile && prevCompile !== mat.onBeforeCompile) { try { prevCompile.call(mat, shader, r); } catch (_) {} }
       Object.assign(shader.uniforms, uniforms);
@@ -2763,7 +2872,7 @@
   function dissolveAndRemove(rootObj, onComplete) { dissolveObject(rootObj, { removeOnDone: false, onComplete }); }
 
   // ====================================================================
-  // 14. PER-FRAME UPDATE (XR Motion/Focus + Live 360° Video Sun/IBL)
+  // 14. PER-FRAME UPDATE (XR Optics, Real Floor, Scaling & Video IBL)
   // ====================================================================
   let emaDt = 0.0167, lastMatScan = 0, lastDiagLog = 0;
   const focusRaycaster = new THREE.Raycaster();
@@ -2791,9 +2900,9 @@
 
   function updateXRCameraOptics(activeCam, delta, now) {
     emaDt = emaDt * 0.92 + delta * 0.08;
-    if (emaDt > 0.025) xrPostState.qualityScale = 0.62;
-    else if (emaDt > 0.018) xrPostState.qualityScale = 0.72;
-    else xrPostState.qualityScale = 0.78;
+    if (emaDt > 0.025) xrPostState.qualityScale = 0.64;
+    else if (emaDt > 0.018) xrPostState.qualityScale = 0.74;
+    else xrPostState.qualityScale = 0.80;
 
     if (!activeCam) return;
     getActiveCameraInfo(activeCam);
@@ -2847,14 +2956,16 @@
     const delta = Math.min(0.05, dt || 0.016);
     const now = elapsed || (performance.now() * 0.001);
 
+    const floorY = getRealFloorY(APP.headPos?.x, APP.headPos?.z);
+    diag.realFloorY = Number(floorY.toFixed(3));
+
     if (APP.headPos) {
       skyDome.position.copy(APP.headPos);
-      skyUniforms.uHeadOffset.value.copy(APP.headPos);
       studioFloor.position.set(APP.headPos.x, -0.005, APP.headPos.z);
       matrixFloor.position.set(APP.headPos.x, -0.005, APP.headPos.z);
       constructFloor.position.set(APP.headPos.x, -0.005, APP.headPos.z);
       deckShadowFloor.position.set(APP.headPos.x, -0.002, APP.headPos.z);
-      arFloor.position.set(APP.headPos.x, -0.001, APP.headPos.z);
+      arFloor.position.set(APP.headPos.x, floorY + 0.001, APP.headPos.z);
       studioDeck.uniforms.uCenterXZ.value.set(APP.headPos.x, APP.headPos.z);
       matrixDeck.uniforms.uCenterXZ.value.set(APP.headPos.x, APP.headPos.z);
       constructDeck.uniforms.uCenterXZ.value.set(APP.headPos.x, APP.headPos.z);
@@ -2877,8 +2988,8 @@
     const inXR = Boolean(renderer && renderer.xr && renderer.xr.isPresenting);
     const activeCam = (inXR ? renderer.xr.getCamera() : null) || APP.camera || scene.getObjectByProperty('isCamera', true);
     updateXRCameraOptics(activeCam, delta, now);
+    stepObjectScaling(delta);
 
-    // Live lighting updates from playing 360° video!
     if (active360Video && !active360Video.paused && now - lastVideoIblSample > 0.65) {
       lastVideoIblSample = now;
       extractEquirectPaletteAndSun(active360Video);
@@ -2902,8 +3013,8 @@
         } else {
           coreDir.position.set(cx + 2.2, 6.2, cz + 2.4);
         }
-        if (coreDir.target) { coreDir.target.position.set(cx, 0.3, cz - 1.2); coreDir.target.updateMatrixWorld(); }
-        globalRealismUniforms.uKeyLightDir.value.copy(coreDir.position).sub(coreDir.target ? coreDir.target.position : new THREE.Vector3(cx, 0.3, cz - 1.2)).normalize();
+        if (coreDir.target) { coreDir.target.position.set(cx, floorY + 0.3, cz - 1.2); coreDir.target.updateMatrixWorld(); }
+        globalRealismUniforms.uKeyLightDir.value.copy(coreDir.position).sub(coreDir.target ? coreDir.target.position : new THREE.Vector3(cx, floorY + 0.3, cz - 1.2)).normalize();
         studioDeck.uniforms.uKeyDir.value.copy(globalRealismUniforms.uKeyLightDir.value);
         matrixDeck.uniforms.uKeyDir.value.copy(globalRealismUniforms.uKeyLightDir.value);
         constructDeck.uniforms.uKeyDir.value.copy(globalRealismUniforms.uKeyLightDir.value);
@@ -2974,7 +3085,7 @@
   const unsubEntity = APP.on ? APP.on('entity:created', (ent) => {
     if (ent && ent.group) {
       patchHierarchyMaterials(ent.group, ent);
-      if (ent.meta) { ent.meta._shadowFootprint = null; ent.meta._giColor = null; ent.meta._giRadius = null; }
+      if (ent.meta) { ent.meta._matPatched = true; ent.meta._shadowFootprint = null; ent.meta._giColor = null; ent.meta._giRadius = null; }
       updateContactShadows();
       lastGiProbeTs = 0;
       updateMutualGIProbes(performance.now() * 0.001);
