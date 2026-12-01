@@ -1,17 +1,16 @@
 
-
 # ======================================================================
-# visual.txt — True Visual Realism Engine (Browser & Stereo WebXR)
+# visual.txt — Fast True Visual Realism Engine (Browser & Stereo WebXR)
 #              Environment-Aware SH Lighting, Bright/Dark Contrast &
-#              Occlusion Spill, Physical Material Profiles & Specular AA,
-#              Per-Eye Depth-Reprojected + Object Motion Blur, Comfort DOF,
-#              Real-Floor Shadows, Joystick + Two-Hand Pinch Resize,
+#              Occlusion Spill, Light Edges & Color Bleed, Physical PBR,
+#              Fast Per-Eye Camera + Object Motion Blur & Comfort DOF,
+#              Real-Floor Shadows, Joystick + Pinch Resize,
 #              360° Photos/Videos, GLB & .PLY/.SPZ/.SOG Gaussian Splats
 # ======================================================================
 
 @ability: visual_world_fx
 @autorun
-@desc: Environment-aware SH lighting & occlusion spill, photorealistic material response, WebXR + browser camera/object motion blur & depth blur, real-floor shadows, resizing, 360° photos/videos, GLB & Gaussian splat scenes.
+@desc: Fast environment-aware SH lighting & occlusion spill, photorealistic materials, WebXR + browser camera/object motion blur & depth blur, real-floor shadows, resizing, 360° photos/videos, GLB & Gaussian splats.
 @match: environment | passthrough | matrix mode | matrix black | construct mode | construct gray | default room | 360 | glb scene | splat | ply | spz | sog | scene | realism | photorealism | smoke | clouds | motion blur | depth of field | focus | الواقعية | بيئة ماتريكس | الغرفة البيضاء | الواقع المعزز
 @code:
 (function () {
@@ -67,10 +66,17 @@
   const emptyTex = new THREE.DataTexture(new Uint8Array([4, 10, 14, 255]), 1, 1, THREE.RGBAFormat);
   emptyTex.needsUpdate = true;
 
+  const isMobileLike = /Quest|Android|Mobile|Oculus/i.test(navigator.userAgent || '');
+
   const TUNE = {
-    xrDofStrength: 0.78, desktopDofStrength: 0.92,
-    camMotionScale: 1.25, objMotionScale: 1.35, maxMotionUV: 0.075,
-    exposureAdaptSpeed: 1.85, grainScale: 0.72
+    xrDofStrength: 0.78,
+    desktopDofStrength: 0.90,
+    camMotionGain: 14.0,
+    objMotionScale: 1.35,
+    maxMotionUV: 0.085,
+    motionSmooth: 0.72,
+    exposureAdaptSpeed: 1.85,
+    grainScale: 0.75
   };
 
   // ====================================================================
@@ -259,9 +265,9 @@
     envField.hasCustomImage = false;
     envField.source = 'procedural_' + modeName;
     if (modeName === 'matrix_black') {
-      envField.tSh0.set(0.06, 0.12, 0.09); envField.tSh1x.set(0.04, 0.06, 0.05); envField.tSh1y.set(0.12, 0.14, 0.11); envField.tSh1z.set(0.03, 0.05, 0.04);
-      envField.tBrightDir.set(0.36, 0.84, 0.40).normalize(); envField.tBrightCol.set(1.15, 1.24, 1.12);
-      envField.tDarkDir.set(-0.42, -0.70, -0.58).normalize(); envField.tDarkCol.set(0.02, 0.07, 0.04); envField.baseExposure = 1.06;
+      envField.tSh0.set(0.06, 0.14, 0.10); envField.tSh1x.set(0.04, 0.06, 0.05); envField.tSh1y.set(0.12, 0.15, 0.12); envField.tSh1z.set(0.03, 0.05, 0.04);
+      envField.tBrightDir.set(0.36, 0.84, 0.40).normalize(); envField.tBrightCol.set(1.15, 1.28, 1.14);
+      envField.tDarkDir.set(-0.42, -0.70, -0.58).normalize(); envField.tDarkCol.set(0.02, 0.08, 0.04); envField.baseExposure = 1.05;
     } else if (modeName === 'construct_gray') {
       envField.tSh0.set(0.40, 0.43, 0.47); envField.tSh1x.set(0.05, 0.05, 0.04); envField.tSh1y.set(0.14, 0.15, 0.16); envField.tSh1z.set(0.04, 0.04, 0.04);
       envField.tBrightDir.set(0.45, 0.80, 0.38).normalize(); envField.tBrightCol.set(1.18, 1.15, 1.08);
@@ -275,7 +281,7 @@
 
   function updateEnvironmentAnalyzer(now, delta) {
     if (!realismEnabled) return;
-    if (now - envField.lastAnalyzeTime > 0.14) {
+    if (now - envField.lastAnalyzeTime > 0.15) {
       envField.lastAnalyzeTime = now;
       const inAR = APP.xrMode === 'ar' || !!APP.isAR;
       if (inAR && APP.xrLightEstimationActive && APP.xrLightEstimate) {
@@ -326,7 +332,7 @@
     const brightLum = (0.2126 * envField.brightCol.x + 0.7152 * envField.brightCol.y + 0.0722 * envField.brightCol.z);
     const viewLum = 0.2126 * viewR + 0.7152 * viewG + 0.0722 * viewB + brightAlign * brightLum * 0.22;
 
-    envField.targetExposure = THREE.MathUtils.clamp(envField.baseExposure * THREE.MathUtils.clamp(0.92 + (0.28 - viewLum) * 0.55, 0.84, 1.24), 0.82, 1.28);
+    envField.targetExposure = THREE.MathUtils.clamp(envField.baseExposure * THREE.MathUtils.clamp(0.92 + (0.28 - viewLum) * 0.55, 0.84, 1.24), 0.84, 1.26);
     const adaptRate = envField.targetExposure < envField.adaptedExposure ? TUNE.exposureAdaptSpeed * 1.35 : TUNE.exposureAdaptSpeed * 0.75;
     envField.adaptedExposure += (envField.targetExposure - envField.adaptedExposure) * Math.min(1, delta * adaptRate);
     diag.adaptedExposure = Number(envField.adaptedExposure.toFixed(3));
@@ -441,7 +447,7 @@
     });
     const out = weightSum > 0 ? new THREE.Color(r / weightSum, g / weightSum, b / weightSum) : new THREE.Color(0.5, 0.5, 0.5);
     const hsl = {}; out.getHSL(hsl);
-    out.setHSL(hsl.h, Math.min(1.0, hsl.s * 1.25 + 0.08), Math.max(0.20, Math.min(0.75, hsl.l)));
+    out.setHSL(hsl.h, Math.min(1.0, hsl.s * 1.35 + 0.10), Math.max(0.24, Math.min(0.75, hsl.l)));
     out._occOpacity = matCount > 0 ? THREE.MathUtils.clamp(opacitySum / matCount, 0.2, 1.0) : 1.0;
     if (ent.meta) ent.meta._giColor = out;
     return out;
@@ -463,7 +469,7 @@
         ent.group.updateMatrixWorld(true); tmpProbeBox.setFromObject(ent.group);
         if (tmpProbeBox.isEmpty()) continue;
         tmpProbeBox.getCenter(tmpProbeCenter); tmpProbeBox.getSize(tmpProbeSize);
-        ent.meta._giRadius = Math.max(0.16, tmpProbeSize.length() * 0.34);
+        ent.meta._giRadius = Math.max(0.18, tmpProbeSize.length() * 0.36);
         ent.meta._giLocalOffset = tmpProbeCenter.clone().sub(ent.group.position);
       } else tmpProbeCenter.copy(ent.group.position).add(ent.meta._giLocalOffset);
       candidates.push({ cx: tmpProbeCenter.x, cy: tmpProbeCenter.y, cz: tmpProbeCenter.z, rad: ent.meta._giRadius, distSq: tmpProbeCenter.distanceToSquared(refPos), col: sampleEntityColorAndOpacity(ent) });
@@ -478,7 +484,7 @@
   }
 
   // ====================================================================
-  // 3. CLEAN NATURAL SKY DOME
+  // 3. CLEAN NATURAL SKY DOME (Proper #include Newlines!)
   // ====================================================================
   const skyUniforms = {
     uTime: { value: 0 }, uProgress: { value: 1.0 }, uModeA: { value: 0 }, uModeB: { value: 0 },
@@ -490,7 +496,7 @@
 
   const skyMat = new THREE.ShaderMaterial({
     uniforms: skyUniforms, side: THREE.BackSide, transparent: true, depthWrite: false, toneMapped: true,
-    vertexShader: 'varying vec3 vDir; void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    vertexShader: 'varying vec3 vDir;\nvoid main(){\n  vDir = normalize(position);\n  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);\n}',
     fragmentShader: [
       'uniform float uTime, uProgress, uModeA, uModeB, uIsAR, uRealism, uVRGrain, uApplyOutput;',
       'uniform sampler2D uTex360A, uTex360B, uGlyphTex; uniform vec3 uSweepDir, uEdgeColA, uEdgeColB; varying vec3 vDir;',
@@ -529,9 +535,14 @@
       '    outCol=vec4(blended.rgb+mix(uEdgeColB,uEdgeColA,razor)*(halo*0.95+razor*2.2)+seamGlyphs*halo*1.4,max(blended.a,halo*0.95));',
       '  }',
       '  if(outCol.a<0.01) discard;',
-      '  if(uVRGrain>0.5&&uRealism>0.5&&uModeB<2.5) outCol.rgb=max(vec3(0.0),outCol.rgb+vec3((screenHash(floor(gl_FragCoord.xy*0.5)+fract(uTime*19.7)*97.0)-0.5)*0.016));',
+      '  if(uVRGrain>0.5&&uRealism>0.5&&uModeB<2.5) outCol.rgb=max(vec3(0.0),outCol.rgb+vec3((screenHash(floor(gl_FragCoord.xy*0.5)+fract(uTime*19.7)*97.0)-0.5)*0.018));',
       '  gl_FragColor=outCol;',
-      '  if(uApplyOutput>0.5){ if(uModeB<2.5||uProgress<0.998){ #include <tonemapping_fragment>\n } #include <colorspace_fragment>\n }',
+      '  if(uApplyOutput>0.5){',
+      '    if(uModeB<2.5||uProgress<0.998){',
+      '#include <tonemapping_fragment>',
+      '    }',
+      '#include <colorspace_fragment>',
+      '  }',
       '}'
     ].join('\n')
   });
@@ -580,7 +591,7 @@
     };
     const mat = new THREE.ShaderMaterial({
       uniforms, transparent: false, depthWrite: true, toneMapped: true,
-      vertexShader: 'varying vec3 vWPos; void main(){ vec4 wp=modelMatrix*vec4(position,1.0); vWPos=wp.xyz; gl_Position=projectionMatrix*viewMatrix*wp; }',
+      vertexShader: 'varying vec3 vWPos;\nvoid main(){\n  vec4 wp=modelMatrix*vec4(position,1.0); vWPos=wp.xyz; gl_Position=projectionMatrix*viewMatrix*wp;\n}',
       fragmentShader: [
         'uniform float uTime, uOpacity, uRealism, uVRGrain, uApplyOutput, uPulseSpeed, uGridOpacity;',
         'uniform vec3 uBase, uMajor, uMinor, uHorizonBg, uKeyDir, uBrightDir; uniform vec2 uCenterXZ;',
@@ -601,17 +612,20 @@
         '    vec3 lv=normalize(mix(uKeyDir,uBrightDir,0.65)); vec2 sOff=(lv.xz/max(0.32,lv.y));',
         '    for(int i=0;i<4;i++){ if(uOccCol[i].w>0.05){',
         '      vec3 pP=uOccPos[i].xyz; float pR=max(0.18,uOccPos[i].w), hf=1.0-smoothstep(0.0,2.4,max(0.0,pP.y-pR*0.5));',
-        '      col+=uOccCol[i].rgb*exp(-pow(length(vWPos.xz-pP.xz)/(pR*1.6),1.8))*hf*0.36;',
+        '      col+=uOccCol[i].rgb*exp(-pow(length(vWPos.xz-pP.xz)/(pR*1.6),1.8))*hf*0.38;',
         '      vec2 cc=pP.xz-sOff*max(0.0,pP.y*0.62); float pr=pR*(1.05+max(0.0,pP.y)*0.35);',
         '      float cm=(1.0-smoothstep(pr*0.35,pr*1.35,length(vWPos.xz-cc)))*hf;',
-        '      col=mix(col,col*mix(vec3(0.28),uOccCol[i].rgb*0.88,0.50),cm*0.56*uOccCol[i].w);',
+        '      col=mix(col,col*mix(vec3(0.28),uOccCol[i].rgb*0.88,0.52),cm*0.56*uOccCol[i].w);',
         '    }}',
         '  }',
         '  col+=uMajor*gridBloom(vWPos.xz,1.0)*0.24*uRealism*uGridOpacity*(0.65+pulse*0.75);',
         '  col=mix(uHorizonBg,mix(col,uMajor*(0.85+pulse*0.70),gMaj*0.82*uGridOpacity),fade*uOpacity);',
         '  if(uVRGrain>0.5&&uRealism>0.5) col=max(vec3(0.0),col+vec3((screenHash(floor(gl_FragCoord.xy*0.5)+fract(uTime*19.7)*97.0)-0.5)*0.018));',
         '  gl_FragColor=vec4(col,1.0);',
-        '  if(uApplyOutput>0.5){ #include <tonemapping_fragment>\n #include <colorspace_fragment>\n }',
+        '  if(uApplyOutput>0.5){',
+        '#include <tonemapping_fragment>',
+        '#include <colorspace_fragment>',
+        '  }',
         '}'
       ].join('\n')
     });
@@ -683,7 +697,7 @@
     return new THREE.ShaderMaterial({
       uniforms: { uTime: smokeUniforms.uTime, uOpacity: smokeUniforms.uOpacity, uEnvTint: smokeUniforms.uEnvTint, uApplyOutput: smokeUniforms.uApplyOutput, uSmokeTex: smokeUniforms.uSmokeTex, uSeed: { value: seedOffset }, uDensity: { value: densityScale } },
       transparent: true, depthWrite: false, side: THREE.DoubleSide, toneMapped: true,
-      vertexShader: 'varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }',
+      vertexShader: 'varying vec2 vUv;\nvoid main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }',
       fragmentShader: [
         'uniform float uTime, uOpacity, uApplyOutput, uSeed, uDensity; uniform vec3 uEnvTint; uniform sampler2D uSmokeTex; varying vec2 vUv;',
         'void main(){',
@@ -693,7 +707,10 @@
         '  float fil=sA.g*0.52+sB.g*0.48, alpha=pow(clamp(1.0-r,0.0,1.0),1.55)*smoothstep(0.0,0.24,vUv.y)*smoothstep(0.22,0.80,fil*0.55+(sA.r*0.45+sB.b*0.55)*0.45)*uDensity*uOpacity;',
         '  if(alpha<0.004) discard;',
         '  gl_FragColor=vec4(mix(mix(vec3(0.28,0.40,0.42),uEnvTint*0.50,0.62),mix(vec3(0.92,0.98,0.96),uEnvTint*1.05,0.22),smoothstep(0.14,0.90,clamp(vUv.y*0.65+fil*0.45-0.10,0.0,1.0))),alpha);',
-        '  if(uApplyOutput>0.5){ #include <tonemapping_fragment>\n #include <colorspace_fragment>\n }',
+        '  if(uApplyOutput>0.5){',
+        '#include <tonemapping_fragment>',
+        '#include <colorspace_fragment>',
+        '  }',
         '}'
       ].join('\n')
     });
@@ -713,8 +730,8 @@
   const shaftUniforms = { uTime: { value: 0 }, uOpacity: { value: 1.0 } };
   const shaftMat = new THREE.ShaderMaterial({
     uniforms: shaftUniforms, transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending,
-    vertexShader: 'varying vec2 vUv; varying vec3 vNormalV, vViewDir; void main(){ vUv=uv; vec4 mv=modelViewMatrix*vec4(position,1.0); vNormalV=normalize(normalMatrix*normal); vViewDir=normalize(-mv.xyz); gl_Position=projectionMatrix*mv; }',
-    fragmentShader: 'uniform float uTime, uOpacity; varying vec2 vUv; varying vec3 vNormalV, vViewDir; void main(){ float a=pow(abs(dot(normalize(vNormalV),normalize(vViewDir))),2.8)*smoothstep(0.0,0.35,vUv.y)*(1.0-smoothstep(0.55,1.0,vUv.y))*(0.60+0.40*sin(vUv.x*18.85+uTime*0.45))*0.09*uOpacity; if(a<0.002) discard; gl_FragColor=vec4(mix(vec3(0.04,0.88,0.48),vec3(0.75,1.0,0.90),vUv.y*0.55),a); }'
+    vertexShader: 'varying vec2 vUv; varying vec3 vNormalV, vViewDir;\nvoid main(){ vUv=uv; vec4 mv=modelViewMatrix*vec4(position,1.0); vNormalV=normalize(normalMatrix*normal); vViewDir=normalize(-mv.xyz); gl_Position=projectionMatrix*mv; }',
+    fragmentShader: 'uniform float uTime, uOpacity; varying vec2 vUv; varying vec3 vNormalV, vViewDir;\nvoid main(){ float a=pow(abs(dot(normalize(vNormalV),normalize(vViewDir))),2.8)*smoothstep(0.0,0.35,vUv.y)*(1.0-smoothstep(0.55,1.0,vUv.y))*(0.60+0.40*sin(vUv.x*18.85+uTime*0.45))*0.09*uOpacity; if(a<0.002) discard; gl_FragColor=vec4(mix(vec3(0.04,0.88,0.48),vec3(0.75,1.0,0.90),vUv.y*0.55),a); }'
   });
   const shaftGeoList = [];
   [{ x: -2.0, z: -3.5, rTop: 0.35, rBot: 1.4, h: 7.5, tx: 0.05, tz: -0.09 }, { x: 2.2, z: -3.8, rTop: 0.42, rBot: 1.5, h: 7.8, tx: 0.04, tz: 0.10 }, { x: 0.0, z: -5.0, rTop: 0.50, rBot: 1.8, h: 8.2, tx: 0.06, tz: 0.01 }].forEach((sp) => {
@@ -728,8 +745,8 @@
   const moteUniforms = { uTime: { value: 0 }, uOpacity: { value: 1.0 }, uSize: { value: 12.0 * Math.min(2, window.devicePixelRatio || 1) } };
   const moteMat = new THREE.ShaderMaterial({
     uniforms: moteUniforms, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-    vertexShader: 'attribute float aPhase; uniform float uSize, uTime; varying float vAlpha; void main(){ vec3 p=position; p.x+=sin(uTime*0.4+aPhase)*0.14; p.z+=cos(uTime*0.35+aPhase*1.3)*0.14; vec4 mv=modelViewMatrix*vec4(p,1.0); float d=max(0.4,-mv.z); gl_PointSize=clamp(uSize/d,1.5,8.0); vAlpha=(0.45+0.55*sin(uTime*2.1+aPhase*3.0))*smoothstep(11.0,2.0,d); gl_Position=projectionMatrix*mv; }',
-    fragmentShader: 'uniform float uOpacity; varying float vAlpha; void main(){ float d=length(gl_PointCoord-vec2(0.5))*2.0; if(d>1.0) discard; float core=pow(1.0-d,2.8); gl_FragColor=vec4(mix(vec3(0.05,0.95,0.55),vec3(0.92,1.0,0.96),core),core*vAlpha*uOpacity*0.85); }'
+    vertexShader: 'attribute float aPhase; uniform float uSize, uTime; varying float vAlpha;\nvoid main(){ vec3 p=position; p.x+=sin(uTime*0.4+aPhase)*0.14; p.z+=cos(uTime*0.35+aPhase*1.3)*0.14; vec4 mv=modelViewMatrix*vec4(p,1.0); float d=max(0.4,-mv.z); gl_PointSize=clamp(uSize/d,1.5,8.0); vAlpha=(0.45+0.55*sin(uTime*2.1+aPhase*3.0))*smoothstep(11.0,2.0,d); gl_Position=projectionMatrix*mv; }',
+    fragmentShader: 'uniform float uOpacity; varying float vAlpha;\nvoid main(){ float d=length(gl_PointCoord-vec2(0.5))*2.0; if(d>1.0) discard; float core=pow(1.0-d,2.8); gl_FragColor=vec4(mix(vec3(0.05,0.95,0.55),vec3(0.92,1.0,0.96),core),core*vAlpha*uOpacity*0.85); }'
   });
   const motePts = new THREE.Points(moteGeo, moteMat); motePts.frustumCulled = false; motePts.renderOrder = 4; motePts.userData.skipRealism = true; matrixAtmoGroup.add(motePts);
 
@@ -751,7 +768,7 @@
       return;
     }
     if (coreDir && coreDir.shadow) {
-      const isMobile = /Quest|Android|Mobile|Oculus/i.test(navigator.userAgent || ''), desiredSize = isMobile ? 1024 : 2048;
+      const desiredSize = isMobileLike ? 1024 : 2048;
       if (coreDir.shadow.mapSize.width !== desiredSize) { coreDir.shadow.mapSize.set(desiredSize, desiredSize); if (coreDir.shadow.map) { coreDir.shadow.map.dispose(); coreDir.shadow.map = null; } }
       coreDir.shadow.camera.left = -3.6; coreDir.shadow.camera.right = 3.6; coreDir.shadow.camera.top = 3.6; coreDir.shadow.camera.bottom = -3.6;
       coreDir.shadow.camera.near = 0.4; coreDir.shadow.camera.far = 16; coreDir.shadow.bias = -0.0003; coreDir.shadow.normalBias = 0.015; coreDir.shadow.radius = 2.6;
@@ -767,7 +784,7 @@
       if (coreHemi) { coreHemi.color.setHex(0xdbeafe); coreHemi.groundColor.setHex(0x10442e); coreHemi.intensity = 0.56; }
       if (coreDir) { coreDir.color.setHex(0xfff9f0); coreDir.intensity = 1.55; }
       skyFillDir.color.setHex(0xbcd9ff); skyFillDir.intensity = 0.52; rimDir.color.setHex(0x28ffa0); rimDir.intensity = 1.35;
-      groundBounceDir.color.setHex(0x10b981); groundBounceDir.intensity = 0.48; floorBouncePt.color.setHex(0x10e87a); floorBouncePt.intensity = 0.55; envField.baseExposure = 1.06;
+      groundBounceDir.color.setHex(0x10b981); groundBounceDir.intensity = 0.48; floorBouncePt.color.setHex(0x10e87a); floorBouncePt.intensity = 0.55; envField.baseExposure = 1.05;
     } else if (envName === 'construct_gray') {
       if (coreHemi) { coreHemi.color.setHex(0xffffff); coreHemi.groundColor.setHex(0xcbd5e1); coreHemi.intensity = 0.85; }
       if (coreDir) { coreDir.color.setHex(0xfffbeb); coreDir.intensity = 1.45; }
@@ -787,7 +804,7 @@
   }
 
   // ====================================================================
-  // 7. PHOTOREALISTIC PHYSICAL MATERIALS + SPATIAL SH + OCCLUSION SPILL
+  // 7. PHOTOREALISTIC PHYSICAL MATERIALS + LIGHT EDGES + COLOR BLEED
   // ====================================================================
   const globalRealismUniforms = {
     uRealism: { value: 1.0 }, uTime: { value: 0.0 },
@@ -802,12 +819,12 @@
     const nm = String(mat.name || '').toLowerCase(), metal = typeof mat.metalness === 'number' ? mat.metalness : 0.0, rough = typeof mat.roughness === 'number' ? mat.roughness : 0.5;
     if (metal > 0.58 || /metal|steel|iron|gold|silver|chrome|brass|copper|alum/.test(nm)) return new THREE.Vector4(0.05, 0.0, 0.0, 1.02);
     if ((mat.transparent && mat.opacity < 0.86) || /glass|crystal|water|lens|ice/.test(nm)) return new THREE.Vector4(0.02, 0.06, 0.0, 1.15);
-    if (/fabric|cloth|wool|cotton|linen|velvet|felt|carpet|fur|hair/.test(nm)) return new THREE.Vector4(0.16, 0.34, 0.30, 0.45);
-    if (/rubber|tire|silicone|foam|sponge/.test(nm)) return new THREE.Vector4(0.12, 0.16, 0.14, 0.62);
+    if (/fabric|cloth|wool|cotton|linen|velvet|felt|carpet|fur|hair/.test(nm)) return new THREE.Vector4(0.16, 0.34, 0.32, 0.45);
+    if (/rubber|tire|silicone|foam|sponge/.test(nm)) return new THREE.Vector4(0.12, 0.16, 0.16, 0.62);
     if (/wood|timber|oak|pine|bark|stone|brick|concrete|rock|clay|paper|cardboard/.test(nm)) return new THREE.Vector4(0.14, 0.14, 0.04, 0.68);
     if (/skin|flesh|leaf|plant|wax|organic/.test(nm)) return new THREE.Vector4(0.08, 0.36, 0.08, 0.78);
     if (rough > 0.85) return new THREE.Vector4(0.13, 0.22, 0.12, 0.58);
-    return new THREE.Vector4(0.07, 0.14, 0.04, 0.94);
+    return new THREE.Vector4(0.07, 0.16, 0.04, 0.94);
   }
 
   function convertUnlitIfEligible(obj, mat, allowUnlitUpgrade) {
@@ -833,7 +850,7 @@
     const matProfile = classifyMaterialProfile(mat);
     const prevCompile = mat.onBeforeCompile;
     const prevKey = typeof mat.customProgramCacheKey === 'function' ? mat.customProgramCacheKey() : '';
-    mat.customProgramCacheKey = function () { return (prevKey ? prevKey + '|' : '') + 'wxr_photo_realism_v15_' + (isStd ? 'std' : (isLit ? 'lit' : 'bas')); };
+    mat.customProgramCacheKey = function () { return (prevKey ? prevKey + '|' : '') + 'wxr_photo_realism_v16_' + (isStd ? 'std' : (isLit ? 'lit' : 'bas')); };
 
     mat.onBeforeCompile = function (shader, r) {
       if (prevCompile && prevCompile !== mat.onBeforeCompile) { try { prevCompile.call(mat, shader, r); } catch (_) {} }
@@ -883,8 +900,8 @@
         'vec4 realDetB = texture2D(uDetailTex, vRealLPos.zy * 4.60 + 0.37) * realTriW.x + texture2D(uDetailTex, vRealLPos.xz * 4.60 + 0.37) * realTriW.y + texture2D(uDetailTex, vRealLPos.xy * 4.60 + 0.37) * realTriW.z;',
         'float realBrightVis = 1.0, realCurvAO = 1.0; vec3 realSpillTint = vec3(1.0);',
         'if (uRealism > 0.5) {',
-        '  float microTone = (realDetA.r - 0.5) * 0.055 + (realDetB.r - 0.5) * 0.045;',
-        '  float scuffs = clamp(realDetA.b * 0.22 + realDetB.b * 0.28, 0.0, 1.0);',
+        '  float microTone = (realDetA.r - 0.5) * 0.06 + (realDetB.r - 0.5) * 0.05;',
+        '  float scuffs = clamp(realDetA.b * 0.25 + realDetB.b * 0.30, 0.0, 1.0);',
         '  float groundAO = mix(0.68, 1.0, smoothstep(0.0, 0.26, max(0.0, vRealWPos.y)));',
         '  float underShade = mix(0.84, 1.0, clamp(realSmoothWN.y * 0.5 + 0.5, 0.0, 1.0));',
         '  realCurvAO = mix(1.0, 0.78, clamp(length(fwidth(realSmoothWN)) * 1.4, 0.0, 1.0) * (1.0 - clamp(realSmoothWN.y * 0.5 + 0.5, 0.0, 1.0)));',
@@ -897,15 +914,14 @@
         '        float perpD = length(toOcc - uBrightDir * proj), coneR = rO * (0.82 + proj * 0.26);',
         '        float block = (1.0 - smoothstep(coneR * 0.38, coneR * 1.22, perpD)) * smoothstep(0.06, rO * 0.48, proj) * (1.0 - smoothstep(rO * 3.8, rO * 7.5, proj));',
         '        realBrightVis *= (1.0 - block * 0.72 * uOccCol[i].w);',
-        '        realSpillTint = mix(realSpillTint, mix(vec3(0.55), uOccCol[i].rgb, 0.65), block * 0.40);',
+        '        realSpillTint = mix(realSpillTint, mix(vec3(0.45), uOccCol[i].rgb * 0.95, 0.58), block * 0.48);',
         '      }',
         '    }',
         '  }',
-        '  diffuseColor.rgb *= mix(vec3(1.0), realSpillTint, 0.35);',
+        '  diffuseColor.rgb *= mix(vec3(1.0), realSpillTint, 0.45);',
         '}'
       ].join('\n');
 
-      // FIXED: Uses realSmoothWN (declared in color_fragment) instead of normal (not yet declared in roughnessmap_fragment!)
       const fragRoughHook = [
         '#include <roughnessmap_fragment>',
         'if (uRealism > 0.5) {',
@@ -933,6 +949,7 @@
         '}'
       ].join('\n');
 
+      // Rich visible light edges, true cross-color bleeding, SH spatial lighting & bright/dark occlusion spill
       const fragLightsHook = [
         '#include <lights_fragment_end>',
         'if (uRealism > 0.5) {',
@@ -941,24 +958,30 @@
         '  vec3 Vworld = normalize((vec4(Vdir, 0.0) * viewMatrix).xyz + vec3(0.0, 1e-5, 0.0));',
         '  float NdotV = clamp(abs(dot(normalize(normal), Vdir)), 0.0, 1.0);',
         '  vec3 shIrrad = max(vec3(0.02), uSh0 + uSh1x * wn.x + uSh1y * wn.y + uSh1z * wn.z);',
-        '  reflectedLight.indirectDiffuse += diffuseColor.rgb * shIrrad * 0.28;',
-        '  float wrapK = 0.22 + uMatProfile.y, wrapB = pow(clamp((dot(wn, uBrightDir) + wrapK) / (1.0 + wrapK), 0.0, 1.0), 1.45);',
-        '  reflectedLight.directDiffuse += diffuseColor.rgb * uBrightCol * wrapB * realBrightVis * 0.26;',
-        '  float naturalRim = pow(1.0 - NdotV, 4.2) * smoothstep(-0.25, 0.72, dot(-Vworld, uBrightDir)) * realBrightVis;',
-        '  reflectedLight.indirectDiffuse += mix(uBrightCol, uEnvRimCol, 0.35) * diffuseColor.rgb * naturalRim * (0.28 + uRimStrength * 0.35);',
+        '  reflectedLight.indirectDiffuse += diffuseColor.rgb * shIrrad * 0.32;',
+        '  float wrapK = 0.24 + uMatProfile.y, wrapB = pow(clamp((dot(wn, uBrightDir) + wrapK) / (1.0 + wrapK), 0.0, 1.0), 1.4);',
+        '  reflectedLight.directDiffuse += diffuseColor.rgb * uBrightCol * wrapB * realBrightVis * 0.28;',
+        // Natural light-wrapping edge highlight (brightest facing the bright region, never zero on dark objects)
+        '  float rimCore = pow(1.0 - NdotV, 3.6);',
+        '  float brightWeight = (0.35 + 0.65 * smoothstep(-0.30, 0.70, dot(-Vworld, uBrightDir))) * mix(0.28, 1.0, realBrightVis);',
+        '  vec3 edgeLightCol = mix(uEnvRimCol, uBrightCol, 0.45);',
+        '  reflectedLight.indirectDiffuse += edgeLightCol * mix(vec3(0.32), diffuseColor.rgb, 0.42) * rimCore * uRimStrength * brightWeight;',
+        // Dark-region shadow pull & floor bounce
         '  float NdotD = clamp(dot(wn, uDarkDir), 0.0, 1.0);',
-        '  reflectedLight.indirectDiffuse = mix(reflectedLight.indirectDiffuse, reflectedLight.indirectDiffuse * mix(vec3(0.65), uDarkCol * 1.4 + vec3(0.25), 0.5), NdotD * 0.28);',
+        '  reflectedLight.indirectDiffuse = mix(reflectedLight.indirectDiffuse, reflectedLight.indirectDiffuse * mix(vec3(0.62), uDarkCol * 1.4 + vec3(0.24), 0.5), NdotD * 0.26);',
         '  float floorProx = 1.0 - smoothstep(0.0, 0.90, max(0.0, vRealWPos.y)), downward = clamp(-wn.y * 0.72 + 0.28, 0.0, 1.0);',
-        '  reflectedLight.indirectDiffuse += uEnvBounceCol * diffuseColor.rgb * floorProx * downward * 0.34 * uBounceStrength;',
+        '  reflectedLight.indirectDiffuse += uEnvBounceCol * mix(vec3(0.22), diffuseColor.rgb, 0.70) * floorProx * downward * 0.44 * uBounceStrength;',
+        // True cross-color environmental bleeding from nearby objects (red bleeds onto blue/white!)
         '  vec3 mutualGI = vec3(0.0);',
         '  for (int i = 0; i < 4; i++) {',
         '    if (uOccCol[i].w > 0.05) {',
         '      vec3 toO = uOccPos[i].xyz - vRealWPos; float dO = length(toO), rO = max(0.20, uOccPos[i].w);',
-        '      if (dO > rO * 0.45 && dO < rO * 4.5) mutualGI += uOccCol[i].rgb * diffuseColor.rgb * clamp(dot(wn, toO / dO) * 0.65 + 0.35, 0.0, 1.0) * exp(-pow(dO / (rO * 2.1), 1.8)) * 0.48;',
+        '      if (dO > rO * 0.42 && dO < rO * 4.6) mutualGI += uOccCol[i].rgb * mix(vec3(0.28), diffuseColor.rgb, 0.65) * clamp(dot(wn, toO / dO) * 0.65 + 0.35, 0.0, 1.0) * exp(-pow(dO / (rO * 2.1), 1.8)) * 0.68;',
         '    }',
         '  }',
         '  reflectedLight.indirectDiffuse += mutualGI;',
-        '  reflectedLight.indirectDiffuse += mix(vec3(1.0), diffuseColor.rgb, 0.45) * uBrightCol * pow(1.0 - NdotV, 3.2) * uMatProfile.z * realBrightVis * 0.32;',
+        // Fabric/rubber grazing sheen & horizon specular occlusion
+        '  reflectedLight.indirectDiffuse += mix(vec3(1.0), diffuseColor.rgb, 0.45) * uBrightCol * pow(1.0 - NdotV, 3.2) * uMatProfile.z * realBrightVis * 0.34;',
         '  float horizOcc = clamp(wn.y * 0.45 + 0.75, 0.28, 1.0) * realCurvAO * mix(0.55, 1.0, realBrightVis);',
         '  reflectedLight.indirectSpecular *= horizOcc * uMatProfile.w;',
         '  reflectedLight.directSpecular *= mix(0.32, 1.0, realBrightVis) * uMatProfile.w;',
@@ -969,8 +992,8 @@
         'if (uRealism > 0.5) {',
         '  vec3 lgV = normalize(cameraPosition - vRealWPos);',
         '  float lgNV = clamp(abs(dot(realWGeomN, lgV)), 0.0, 1.0);',
-        '  float lgRim = pow(1.0 - lgNV, 4.2) * smoothstep(-0.25, 0.7, dot(-lgV, uBrightDir));',
-        '  gl_FragColor.rgb += uEnvRimCol * lgRim * uRimStrength * 0.5 + uEnvBounceCol * gl_FragColor.rgb * (1.0 - smoothstep(0.0, 0.85, max(0.0, vRealWPos.y))) * clamp(-realWGeomN.y * 0.72 + 0.28, 0.0, 1.0) * 0.30 * uBounceStrength;',
+        '  float lgRim = pow(1.0 - lgNV, 3.8) * (0.35 + 0.65 * smoothstep(-0.25, 0.7, dot(-lgV, uBrightDir)));',
+        '  gl_FragColor.rgb += uEnvRimCol * lgRim * uRimStrength + uEnvBounceCol * mix(vec3(0.22), gl_FragColor.rgb, 0.70) * (1.0 - smoothstep(0.0, 0.85, max(0.0, vRealWPos.y))) * clamp(-realWGeomN.y * 0.72 + 0.28, 0.0, 1.0) * 0.38 * uBounceStrength;',
         '}'
       ].join('\n');
 
@@ -1040,7 +1063,7 @@
   }
 
   // ====================================================================
-  // 8. WEBXR + BROWSER PER-EYE MOTION BLUR (CAMERA + OBJECT) & DEPTH BLUR
+  // 8. ULTRA-FAST ANALYTICAL + VELOCITY OPTICAL PIPELINE (WEBXR & BROWSER)
   // ====================================================================
   let canHalfFloat = false, hasDepthTex = false;
   if (renderer) {
@@ -1053,28 +1076,73 @@
 
   const xrPostState = {
     enabled: true, desktopPostEnabled: true, dofEnabled: true, autoFocus: true, motionBlurEnabled: true,
-    qualityScale: 0.78, desktopQualityScale: 0.90, tapMode: 0, focusDist: 1.35, targetFocusDist: 1.35, lastFocusRayTime: 0, insideRender: false
+    qualityScale: 0.72, desktopQualityScale: 0.85, tapMode: 0, focusDist: 1.35, targetFocusDist: 1.35, lastFocusRayTime: 0, insideRender: false
   };
 
   let xrEyeRT = [null, null], xrVelRT = [null, null], desktopRT = null, desktopVelRT = null;
   let postSceneXR = null, postQuadXR = null, xrPostMat = null, desktopPostCam = null;
   const xrEyeParams = [
-    { rt: null, velRt: null, hasDepth: false, hasVel: false, projA: -1.0005, projB: -0.06, invVP: new THREE.Matrix4(), prevVP: new THREE.Matrix4() },
-    { rt: null, velRt: null, hasDepth: false, hasVel: false, projA: -1.0005, projB: -0.06, invVP: new THREE.Matrix4(), prevVP: new THREE.Matrix4() }
+    { rt: null, velRt: null, hasDepth: false, hasVel: false, projA: -1.0005, projB: -0.06 },
+    { rt: null, velRt: null, hasDepth: false, hasVel: false, projA: -1.0005, projB: -0.06 }
   ];
   const camHist = [
-    { hasPrev: false, currVP: new THREE.Matrix4(), prevVP: new THREE.Matrix4(), invCurrVP: new THREE.Matrix4() },
-    { hasPrev: false, currVP: new THREE.Matrix4(), prevVP: new THREE.Matrix4(), invCurrVP: new THREE.Matrix4() }
+    { hasPrev: false, currVP: new THREE.Matrix4(), prevVP: new THREE.Matrix4() },
+    { hasPrev: false, currVP: new THREE.Matrix4(), prevVP: new THREE.Matrix4() }
   ];
-  const desktopHist = { hasPrev: false, currVP: new THREE.Matrix4(), prevVP: new THREE.Matrix4(), invCurrVP: new THREE.Matrix4() };
+  const desktopHist = { hasPrev: false, currVP: new THREE.Matrix4(), prevVP: new THREE.Matrix4() };
 
+  // Live pose tracker updated directly inside renderer.render right after XR pose update!
+  const poseTracker = {
+    xr: { hasPrev: false, prevPos: new THREE.Vector3(), prevQuat: new THREE.Quaternion(), rotVel: new THREE.Vector2(), transVel: new THREE.Vector2(), rollVel: 0 },
+    desktop: { hasPrev: false, prevPos: new THREE.Vector3(), prevQuat: new THREE.Quaternion(), rotVel: new THREE.Vector2(), transVel: new THREE.Vector2(), rollVel: 0 }
+  };
+  const tmpInvPrevQ = new THREE.Quaternion(), tmpDeltaQ = new THREE.Quaternion(), tmpEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+  const tmpDeltaP = new THREE.Vector3(), tmpRight = new THREE.Vector3(), tmpUp = new THREE.Vector3(), tmpTargetV = new THREE.Vector2();
+
+  function computeAnalyticalCamMotion(tracker, cam) {
+    getActiveCameraInfo(cam);
+    if (!tracker.hasPrev) {
+      tracker.prevPos.copy(tmpCamPos); tracker.prevQuat.copy(tmpQuat);
+      tracker.rotVel.set(0, 0); tracker.transVel.set(0, 0); tracker.rollVel = 0; tracker.hasPrev = true;
+      return;
+    }
+    tmpInvPrevQ.copy(tracker.prevQuat).invert();
+    tmpDeltaQ.multiplyQuaternions(tmpInvPrevQ, tmpQuat);
+    tmpEuler.setFromQuaternion(tmpDeltaQ, 'YXZ');
+
+    tmpDeltaP.copy(tmpCamPos).sub(tracker.prevPos);
+    tmpRight.set(1, 0, 0).applyQuaternion(tmpQuat);
+    tmpUp.set(0, 1, 0).applyQuaternion(tmpQuat);
+    const strafe = tmpDeltaP.dot(tmpRight), vert = tmpDeltaP.dot(tmpUp);
+
+    const pCam = (cam && cam.isArrayCamera && cam.cameras && cam.cameras.length > 0) ? cam.cameras[0] : cam;
+    const pe = pCam && pCam.projectionMatrix ? pCam.projectionMatrix.elements : null;
+    const tanX = pe ? 1.0 / Math.max(0.05, Math.abs(pe[0])) : 0.8;
+    const tanY = pe ? 1.0 / Math.max(0.05, Math.abs(pe[5])) : 0.6;
+    const g = TUNE.camMotionGain;
+
+    const rvx = THREE.MathUtils.clamp((tmpEuler.y / (2.0 * tanX)) * g, -TUNE.maxMotionUV, TUNE.maxMotionUV);
+    const rvy = THREE.MathUtils.clamp((-tmpEuler.x / (2.0 * tanY)) * g, -TUNE.maxMotionUV, TUNE.maxMotionUV);
+    const tvx = THREE.MathUtils.clamp((-strafe / (2.0 * tanX)) * g, -TUNE.maxMotionUV * 1.5, TUNE.maxMotionUV * 1.5);
+    const tvy = THREE.MathUtils.clamp((-vert / (2.0 * tanY)) * g, -TUNE.maxMotionUV * 1.5, TUNE.maxMotionUV * 1.5);
+
+    tracker.rotVel.lerp(tmpTargetV.set(rvx, rvy), TUNE.motionSmooth);
+    tracker.transVel.lerp(tmpTargetV.set(tvx, tvy), TUNE.motionSmooth);
+    tracker.rollVel = THREE.MathUtils.lerp(tracker.rollVel, THREE.MathUtils.clamp(tmpEuler.z * g * 0.25, -0.06, 0.06), TUNE.motionSmooth);
+
+    tracker.prevPos.copy(tmpCamPos);
+    tracker.prevQuat.copy(tmpQuat);
+    diag.motionMag = Number((tracker.rotVel.length() + tracker.transVel.length()).toFixed(4));
+  }
+
+  // Moving-object velocity buffer (ONLY runs when objects actually move!)
   const velScene = new THREE.Scene(); velScene.autoUpdate = false; velScene.matrixWorldAutoUpdate = false;
   const velProxyPool = [], movingMeshList = [];
 
   const velMat = new THREE.ShaderMaterial({
     depthTest: false, depthWrite: false, side: THREE.DoubleSide, toneMapped: false,
     uniforms: { uCurrVP: { value: new THREE.Matrix4() }, uPrevVP: { value: new THREE.Matrix4() }, uPrevModel: { value: new THREE.Matrix4() }, tDepth: { value: emptyTex }, uInvVelTargetSize: { value: new THREE.Vector2(1 / 512, 1 / 512) } },
-    vertexShader: 'uniform mat4 uCurrVP, uPrevVP, uPrevModel; varying vec4 vCurrClip, vPrevClip; void main(){ vCurrClip=uCurrVP*(modelMatrix*vec4(position,1.0)); vPrevClip=uPrevVP*(uPrevModel*vec4(position,1.0)); gl_Position=vCurrClip; }',
+    vertexShader: 'uniform mat4 uCurrVP, uPrevVP, uPrevModel;\nvarying vec4 vCurrClip, vPrevClip;\nvoid main(){ vCurrClip=uCurrVP*(modelMatrix*vec4(position,1.0)); vPrevClip=uPrevVP*(uPrevModel*vec4(position,1.0)); gl_Position=vCurrClip; }',
     fragmentShader: [
       'uniform sampler2D tDepth; uniform vec2 uInvVelTargetSize; varying vec4 vCurrClip, vPrevClip;',
       'void main(){',
@@ -1101,9 +1169,7 @@
     let moved = false;
     const dx = ae[12] - be[12], dy = ae[13] - be[13], dz = ae[14] - be[14];
     if (dx * dx + dy * dy + dz * dz >= 0.000008) moved = true;
-    else {
-      for (let k = 0; k < 11; k++) { const d = ae[k] - be[k]; if (d * d > 0.00006) { moved = true; break; } }
-    }
+    else { for (let k = 0; k < 11; k++) { const d = ae[k] - be[k]; if (d * d > 0.00006) { moved = true; break; } } }
     if (moved) movingMeshList.push({ mesh: node, prevMat: node.userData._prevMeshMat });
     else node.userData._prevMeshMat.copy(node.matrixWorld);
   }
@@ -1120,8 +1186,8 @@
     }
     for (let i = 0; i < scene.children.length; i++) {
       const ch = scene.children[i];
-      if (!ch || !ch.visible || isProtectedHierarchy(ch) || ch === glbEnvContainer) continue;
-      if (!ch.userData?.entityId) ch.traverse(inspectMeshMotion);
+      if (!ch || !ch.visible || isProtectedHierarchy(ch) || ch === glbEnvContainer || ch.userData?.entityId) continue;
+      ch.traverse(inspectMeshMotion);
     }
     diag.movingObjectsBlurred = movingMeshList.length;
   }
@@ -1140,16 +1206,15 @@
         tScene: { value: emptyTex }, tDepth: { value: emptyTex }, tVel: { value: emptyTex },
         uTexel: { value: new THREE.Vector2(1 / 1024, 1 / 1024) }, uTime: { value: 0 }, uExposure: { value: 1.03 },
         uHasDepth: { value: 0.0 }, uHasVel: { value: 0.0 }, uDofEnabled: { value: 1.0 }, uMotionEnabled: { value: 1.0 },
-        uIsAR: { value: 0.0 }, uTapMode: { value: 0.0 }, uProjA: { value: -1.0005 }, uProjB: { value: -0.06 }, uFocusDist: { value: 1.35 },
-        uInvViewProj: { value: new THREE.Matrix4() }, uPrevViewProj: { value: new THREE.Matrix4() },
-        uCamMotionScale: { value: TUNE.camMotionScale }, uObjMotionScale: { value: TUNE.objMotionScale },
-        uMaxMotionUV: { value: TUNE.maxMotionUV }, uDofStrength: { value: TUNE.xrDofStrength }, uGrainScale: { value: TUNE.grainScale }
+        uIsAR: { value: 0.0 }, uProjA: { value: -1.0005 }, uProjB: { value: -0.06 }, uFocusDist: { value: 1.35 },
+        uCamRotVel: { value: new THREE.Vector2() }, uCamTransVel: { value: new THREE.Vector2() }, uCamRollVel: { value: 0.0 },
+        uObjMotionScale: { value: TUNE.objMotionScale }, uMaxMotionUV: { value: TUNE.maxMotionUV },
+        uDofStrength: { value: TUNE.xrDofStrength }, uGrainScale: { value: TUNE.grainScale }
       },
-      vertexShader: 'varying vec2 vUv; void main(){ vUv=uv; gl_Position=vec4(position.xy,0.0,1.0); }',
+      vertexShader: 'varying vec2 vUv;\nvoid main(){ vUv=uv; gl_Position=vec4(position.xy,0.0,1.0); }',
       fragmentShader: [
-        'uniform sampler2D tScene, tDepth, tVel; uniform vec2 uTexel;',
-        'uniform float uTime, uExposure, uHasDepth, uHasVel, uDofEnabled, uMotionEnabled, uIsAR, uTapMode, uProjA, uProjB, uFocusDist;',
-        'uniform mat4 uInvViewProj, uPrevViewProj; uniform float uCamMotionScale, uObjMotionScale, uMaxMotionUV, uDofStrength, uGrainScale;',
+        'uniform sampler2D tScene, tDepth, tVel; uniform vec2 uTexel, uCamRotVel, uCamTransVel;',
+        'uniform float uTime, uExposure, uHasDepth, uHasVel, uDofEnabled, uMotionEnabled, uIsAR, uProjA, uProjB, uFocusDist, uCamRollVel, uObjMotionScale, uMaxMotionUV, uDofStrength, uGrainScale;',
         'varying vec2 vUv;',
         'float randHash(vec2 p){ vec3 p3=fract(vec3(p.xyx)*0.1031); p3+=dot(p3,p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }',
         'float getViewDist(vec2 uv){ float z=texture2D(tDepth,clamp(uv,0.002,0.998)).x, d=(2.0*z-1.0)+uProjA; if(abs(d)<1e-6) d=(d>=0.0?1e-6:-1e-6); return clamp(uProjB/d,0.03,120.0); }',
@@ -1158,62 +1223,46 @@
         'vec3 linearToSRGB(vec3 c){ return mix(c*12.92,1.055*pow(max(c,vec3(0.0)),vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c)); }',
         'void main(){',
         '  vec4 colA = texture2D(tScene, vUv);',
+        '  float centerDepth = (uHasDepth > 0.5) ? getViewDist(vUv) : 2.0;',
+        // Fast 4-tap jittered Golden-Angle Bokeh DOF (zero banding, bilateral foreground guard)
         '  if (uHasDepth > 0.5 && uDofEnabled > 0.5) {',
-        '    float centerDepth = getViewDist(vUv), coc = computeCoC(centerDepth);',
-        '    if (coc > 0.018 && (uIsAR < 0.5 || colA.a > 0.02)) {',
-        '      vec2 stepUv = uTexel * (13.5 * coc * uDofStrength); float rot = randHash(gl_FragCoord.xy) * 6.283185;',
-        '      vec4 acc = colA; float wSum = 1.0, tapCount = (uTapMode > 0.5) ? 4.0 : 6.0;',
-        '      for (int i = 1; i <= 6; i++) {',
-        '        if (float(i) > tapCount) break;',
-        '        float fi = float(i), rad = sqrt(fi / tapCount), ang = fi * 2.399963 + rot;',
+        '    float coc = computeCoC(centerDepth);',
+        '    if (coc > 0.022 && (uIsAR < 0.5 || colA.a > 0.02)) {',
+        '      vec2 stepUv = uTexel * (13.0 * coc * uDofStrength); float rot = randHash(gl_FragCoord.xy) * 6.283185;',
+        '      vec4 acc = colA; float wSum = 1.0;',
+        '      for (int i = 1; i <= 4; i++) {',
+        '        float fi = float(i), rad = sqrt(fi * 0.25), ang = fi * 2.399963 + rot;',
         '        vec2 tapUv = clamp(vUv + vec2(cos(ang), sin(ang)) * rad * stepUv, 0.002, 0.998);',
         '        vec4 tapCol = texture2D(tScene, tapUv); float tapD = getViewDist(tapUv);',
         '        float w = ((tapD >= centerDepth - 0.14) ? 1.0 : clamp(computeCoC(tapD) * 1.8, 0.08, 1.0)) * mix(1.0, smoothstep(0.02, 0.25, tapCol.a), uIsAR);',
         '        acc += tapCol * w; wSum += w;',
         '      }',
-        '      colA = mix(colA, acc / max(1e-4, wSum), smoothstep(0.018, 0.28, coc));',
+        '      colA = mix(colA, acc / max(1e-4, wSum), smoothstep(0.022, 0.28, coc));',
         '    }',
         '  }',
+        // Fast Analytical Camera (Rotation + Roll + Depth Parallax Translation) + Moving-Object Velocity Blur
         '  if (uMotionEnabled > 0.5) {',
-        '    vec2 camVel = vec2(0.0);',
-        '    if (uHasDepth > 0.5 && (uIsAR < 0.5 || colA.a > 0.015)) {',
-        '      float z = texture2D(tDepth, clamp(vUv, 0.002, 0.998)).x;',
-        '      vec4 worldH = uInvViewProj * vec4(vUv * 2.0 - 1.0, z * 2.0 - 1.0, 1.0);',
-        '      if (abs(worldH.w) > 1e-6) {',
-        '        vec4 prevClip = uPrevViewProj * vec4(worldH.xyz / worldH.w, 1.0);',
-        '        if (prevClip.w > 0.01) camVel = (vUv - ((prevClip.xy / prevClip.w) * 0.5 + 0.5)) * uCamMotionScale;',
-        '      }',
-        '    }',
+        '    vec2 centered = vUv - 0.5;',
+        '    vec2 camVel = uCamRotVel + vec2(-centered.y, centered.x) * uCamRollVel + (uCamTransVel / max(0.35, centerDepth));',
+        '    if (uIsAR > 0.5 && colA.a < 0.015) camVel = vec2(0.0);',
         '    vec2 objVel = vec2(0.0); float objMask = 0.0;',
         '    if (uHasVel > 0.5) {',
         '      vec4 vC = texture2D(tVel, vUv); float bestL = 0.0;',
         '      if (vC.z > 0.5) { objVel = (vC.xy - 0.5) * 0.25 * uObjMotionScale; bestL = length(objVel); objMask = 1.0; }',
-        '      vec2 dOff = uTexel * 8.0;',
-        '      vec4 n0 = texture2D(tVel, clamp(vUv + vec2(dOff.x, 0.0), 0.002, 0.998));',
-        '      vec4 n1 = texture2D(tVel, clamp(vUv - vec2(dOff.x, 0.0), 0.002, 0.998));',
-        '      vec4 n2 = texture2D(tVel, clamp(vUv + vec2(0.0, dOff.y), 0.002, 0.998));',
-        '      vec4 n3 = texture2D(tVel, clamp(vUv - vec2(0.0, dOff.y), 0.002, 0.998));',
+        '      vec2 dOff = uTexel * 7.0;',
+        '      vec4 n0 = texture2D(tVel, clamp(vUv + dOff, 0.002, 0.998));',
+        '      vec4 n1 = texture2D(tVel, clamp(vUv - dOff, 0.002, 0.998));',
         '      if (n0.z > 0.5) { vec2 v0 = (n0.xy - 0.5) * 0.25 * uObjMotionScale; if (length(v0) > bestL) { objVel = v0 * 0.85; bestL = length(objVel); objMask = max(objMask, 0.72); } }',
         '      if (n1.z > 0.5) { vec2 v1 = (n1.xy - 0.5) * 0.25 * uObjMotionScale; if (length(v1) > bestL) { objVel = v1 * 0.85; bestL = length(objVel); objMask = max(objMask, 0.72); } }',
-        '      if (n2.z > 0.5) { vec2 v2 = (n2.xy - 0.5) * 0.25 * uObjMotionScale; if (length(v2) > bestL) { objVel = v2 * 0.85; bestL = length(objVel); objMask = max(objMask, 0.72); } }',
-        '      if (n3.z > 0.5) { vec2 v3 = (n3.xy - 0.5) * 0.25 * uObjMotionScale; if (length(v3) > bestL) { objVel = v3 * 0.85; bestL = length(objVel); objMask = max(objMask, 0.72); } }',
         '    }',
         '    vec2 vel = mix(camVel, objVel, objMask); float vLen = length(vel);',
-        '    if (vLen > 0.0004) {',
+        '    if (vLen > 0.0005) {',
         '      vel = (vLen > uMaxMotionUV) ? vel * (uMaxMotionUV / vLen) : vel;',
         '      float jit = (randHash(gl_FragCoord.xy + fract(uTime * 11.3)) - 0.5) * 0.14;',
-        '      if (uTapMode > 0.5) {',
-        '        vec4 mAcc = colA * 0.32;',
-        '        mAcc += texture2D(tScene, clamp(vUv + vel * (0.28 + jit), 0.002, 0.998)) * 0.22 + texture2D(tScene, clamp(vUv - vel * (0.28 - jit), 0.002, 0.998)) * 0.22;',
-        '        mAcc += texture2D(tScene, clamp(vUv + vel * (0.56 + jit), 0.002, 0.998)) * 0.12 + texture2D(tScene, clamp(vUv - vel * (0.56 - jit), 0.002, 0.998)) * 0.12;',
-        '        colA = mAcc;',
-        '      } else {',
-        '        vec4 mAcc = colA * 0.24;',
-        '        mAcc += texture2D(tScene, clamp(vUv + vel * (0.18 + jit), 0.002, 0.998)) * 0.16 + texture2D(tScene, clamp(vUv - vel * (0.18 - jit), 0.002, 0.998)) * 0.16;',
-        '        mAcc += texture2D(tScene, clamp(vUv + vel * (0.36 + jit), 0.002, 0.998)) * 0.13 + texture2D(tScene, clamp(vUv - vel * (0.36 - jit), 0.002, 0.998)) * 0.13;',
-        '        mAcc += texture2D(tScene, clamp(vUv + vel * (0.54 + jit), 0.002, 0.998)) * 0.09 + texture2D(tScene, clamp(vUv - vel * (0.54 - jit), 0.002, 0.998)) * 0.09;',
-        '        colA = mAcc;',
-        '      }',
+        '      vec4 mAcc = colA * 0.30;',
+        '      mAcc += texture2D(tScene, clamp(vUv + vel * (0.28 + jit), 0.002, 0.998)) * 0.22 + texture2D(tScene, clamp(vUv - vel * (0.28 - jit), 0.002, 0.998)) * 0.22;',
+        '      mAcc += texture2D(tScene, clamp(vUv + vel * (0.58 + jit), 0.002, 0.998)) * 0.13 + texture2D(tScene, clamp(vUv - vel * (0.58 - jit), 0.002, 0.998)) * 0.13;',
+        '      colA = mAcc;',
         '    }',
         '  }',
         '  if (uIsAR > 0.5 && colA.a < 0.012) discard;',
@@ -1231,9 +1280,10 @@
     const sw = Math.max(64, Math.floor(w * scale)), sh = Math.max(64, Math.floor(h * scale));
     if (!slotArr[idx] || slotArr[idx].width !== sw || slotArr[idx].height !== sh) {
       if (slotArr[idx]) { if (slotArr[idx].depthTexture) slotArr[idx].depthTexture.dispose(); slotArr[idx].dispose(); }
+      const useHF = withDepth && canHalfFloat && !isMobileLike;
       const rt = new THREE.WebGLRenderTarget(sw, sh, {
         minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter,
-        format: THREE.RGBAFormat, type: withDepth && canHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType,
+        format: THREE.RGBAFormat, type: useHF ? THREE.HalfFloatType : THREE.UnsignedByteType,
         depthBuffer: withDepth, stencilBuffer: false
       });
       rt.texture.generateMipmaps = false;
@@ -1280,7 +1330,7 @@
       diag.xrActive = inXR;
       if (sparkRendererRef) sparkRendererRef.preUpdate = !inXR;
 
-      // 1) WEBXR STEREO PER-EYE PIPELINE
+      // 1) WEBXR STEREO PER-EYE PIPELINE (Live XR Pose Velocity + Object Velocity + Fast Comfort DOF)
       if (inXR && realismEnabled && xrPostState.enabled && !xrPostState.insideRender && curTarget === null && targetScene === scene) {
         try { if (targetCam && typeof renderer.xr.updateCamera === 'function') renderer.xr.updateCamera(targetCam); } catch (_) {}
         const xrCam = renderer.xr.getCamera();
@@ -1291,6 +1341,8 @@
           const prevShadowAuto = renderer.shadowMap ? renderer.shadowMap.autoUpdate : false;
           try {
             initXRPostResources(); renderer.getDrawingBufferSize(tmpSizeVec);
+            computeAnalyticalCamMotion(poseTracker.xr, xrCam || cams[0]);
+
             const fallbackW = Math.max(256, Math.floor(tmpSizeVec.x / cams.length)), fallbackH = Math.max(256, tmpSizeVec.y), eyeCount = Math.min(2, cams.length);
             diag.xrCamerasCount = cams.length;
             if (sparkRendererRef && typeof sparkRendererRef.update === 'function') { try { sparkRendererRef.update({ scene }); } catch (_) {} }
@@ -1307,7 +1359,6 @@
 
               const hist = camHist[i];
               hist.currVP.multiplyMatrices(eyeCam.projectionMatrix, eyeCam.matrixWorldInverse);
-              hist.invCurrVP.copy(hist.currVP).invert();
               if (!hist.hasPrev) { hist.prevVP.copy(hist.currVP); hist.hasPrev = true; }
 
               if (renderer.shadowMap) renderer.shadowMap.autoUpdate = false;
@@ -1316,7 +1367,6 @@
               if (hd) anyDepth = true;
               xrEyeParams[i].rt = rt; xrEyeParams[i].velRt = vRT; xrEyeParams[i].hasDepth = hd; xrEyeParams[i].hasVel = Boolean(vRT);
               xrEyeParams[i].projA = pe ? pe[10] : -1.0005; xrEyeParams[i].projB = pe ? pe[14] : -0.06;
-              xrEyeParams[i].invVP.copy(hist.invCurrVP); xrEyeParams[i].prevVP.copy(hist.prevVP);
             }
 
             let eyesDrawnThisFrame = 0;
@@ -1325,12 +1375,12 @@
               cu.tScene.value = ep.rt.texture; cu.tDepth.value = ep.hasDepth ? ep.rt.depthTexture : emptyTex; cu.tVel.value = ep.hasVel ? ep.velRt.texture : emptyTex;
               cu.uHasDepth.value = ep.hasDepth ? 1.0 : 0.0; cu.uHasVel.value = ep.hasVel ? 1.0 : 0.0;
               cu.uDofEnabled.value = xrPostState.dofEnabled ? 1.0 : 0.0; cu.uMotionEnabled.value = xrPostState.motionBlurEnabled ? 1.0 : 0.0;
-              cu.uIsAR.value = inAR ? 1.0 : 0.0; cu.uTapMode.value = xrPostState.tapMode; cu.uTexel.value.set(1 / ep.rt.width, 1 / ep.rt.height);
+              cu.uIsAR.value = inAR ? 1.0 : 0.0; cu.uTexel.value.set(1 / ep.rt.width, 1 / ep.rt.height);
               cu.uTime.value = performance.now() * 0.001; cu.uExposure.value = envField.adaptedExposure;
               cu.uProjA.value = ep.projA; cu.uProjB.value = ep.projB; cu.uFocusDist.value = xrPostState.focusDist;
-              cu.uInvViewProj.value.copy(ep.invVP); cu.uPrevViewProj.value.copy(ep.prevVP);
-              cu.uCamMotionScale.value = TUNE.camMotionScale; cu.uObjMotionScale.value = TUNE.objMotionScale;
-              cu.uMaxMotionUV.value = TUNE.maxMotionUV; cu.uDofStrength.value = TUNE.xrDofStrength; cu.uGrainScale.value = TUNE.grainScale;
+              cu.uCamRotVel.value.copy(poseTracker.xr.rotVel); cu.uCamTransVel.value.copy(poseTracker.xr.transVel); cu.uCamRollVel.value = poseTracker.xr.rollVel;
+              cu.uObjMotionScale.value = TUNE.objMotionScale; cu.uMaxMotionUV.value = TUNE.maxMotionUV;
+              cu.uDofStrength.value = TUNE.xrDofStrength; cu.uGrainScale.value = TUNE.grainScale;
               xrPostMat.uniformsNeedUpdate = true; eyesDrawnThisFrame++;
             };
 
@@ -1352,7 +1402,7 @@
         }
       }
 
-      // 2) DESKTOP / BROWSER UNIFIED OPTICAL PIPELINE
+      // 2) DESKTOP / BROWSER OPTICAL PIPELINE (Runs only when DOF or Motion Blur active, fast 5-tap pass!)
       if (!inXR && realismEnabled && xrPostState.desktopPostEnabled && (xrPostState.dofEnabled || xrPostState.motionBlurEnabled) && !xrPostState.insideRender && curTarget === null && targetScene === scene && targetCam) {
         xrPostState.insideRender = true;
         const prevTM = renderer.toneMapping, prevAutoClear = renderer.autoClear, prevShadowAuto = renderer.shadowMap ? renderer.shadowMap.autoUpdate : false;
@@ -1366,9 +1416,8 @@
             desktopRT = rt; renderer.setRenderTarget(rt); renderer.clear();
             origRendererState.renderFn.call(renderer, scene, targetCam);
 
-            // Compute camera VP AFTER scene render so OrbitControls / cameraRig updates are included!
+            computeAnalyticalCamMotion(poseTracker.desktop, targetCam);
             desktopHist.currVP.multiplyMatrices(targetCam.projectionMatrix, targetCam.matrixWorldInverse);
-            desktopHist.invCurrVP.copy(desktopHist.currVP).invert();
             if (!desktopHist.hasPrev) { desktopHist.prevVP.copy(desktopHist.currVP); desktopHist.hasPrev = true; }
 
             if (renderer.shadowMap) renderer.shadowMap.autoUpdate = false;
@@ -1379,12 +1428,12 @@
             cu.tScene.value = rt.texture; cu.tDepth.value = hd ? rt.depthTexture : emptyTex; cu.tVel.value = vRT ? vRT.texture : emptyTex;
             cu.uHasDepth.value = hd ? 1.0 : 0.0; cu.uHasVel.value = vRT ? 1.0 : 0.0;
             cu.uDofEnabled.value = xrPostState.dofEnabled ? 1.0 : 0.0; cu.uMotionEnabled.value = xrPostState.motionBlurEnabled ? 1.0 : 0.0;
-            cu.uIsAR.value = inAR ? 1.0 : 0.0; cu.uTapMode.value = xrPostState.tapMode; cu.uTexel.value.set(1 / rt.width, 1 / rt.height);
+            cu.uIsAR.value = inAR ? 1.0 : 0.0; cu.uTexel.value.set(1 / rt.width, 1 / rt.height);
             cu.uTime.value = performance.now() * 0.001; cu.uExposure.value = envField.adaptedExposure;
             cu.uProjA.value = pe ? pe[10] : -1.0005; cu.uProjB.value = pe ? pe[14] : -0.06; cu.uFocusDist.value = xrPostState.focusDist;
-            cu.uInvViewProj.value.copy(desktopHist.invCurrVP); cu.uPrevViewProj.value.copy(desktopHist.prevVP);
-            cu.uCamMotionScale.value = TUNE.camMotionScale; cu.uObjMotionScale.value = TUNE.objMotionScale;
-            cu.uMaxMotionUV.value = TUNE.maxMotionUV; cu.uDofStrength.value = TUNE.desktopDofStrength; cu.uGrainScale.value = TUNE.grainScale;
+            cu.uCamRotVel.value.copy(poseTracker.desktop.rotVel); cu.uCamTransVel.value.copy(poseTracker.desktop.transVel); cu.uCamRollVel.value = poseTracker.desktop.rollVel;
+            cu.uObjMotionScale.value = TUNE.objMotionScale; cu.uMaxMotionUV.value = TUNE.maxMotionUV;
+            cu.uDofStrength.value = TUNE.desktopDofStrength; cu.uGrainScale.value = TUNE.grainScale;
             xrPostMat.uniformsNeedUpdate = true;
 
             renderer.toneMapping = prevTM; renderer.autoClear = prevAutoClear; renderer.setRenderTarget(null);
@@ -1401,7 +1450,7 @@
         }
       }
 
-      // 3) NATIVE FALLBACK
+      // 3) NATIVE FAST FALLBACK
       const gVal = realismEnabled ? 1.0 : 0.0;
       globalRealismUniforms.uVRGrain.value = gVal; skyUniforms.uVRGrain.value = gVal; matrixDeck.uniforms.uVRGrain.value = gVal; studioDeck.uniforms.uVRGrain.value = gVal; constructDeck.uniforms.uVRGrain.value = gVal;
       setCustomShaderOutputEncoding(curTarget === null);
@@ -1415,7 +1464,6 @@
   // 9. GAUSSIAN SPLAT LOADER (.PLY / .SPZ / .SOG / .SPLAT)
   // ====================================================================
   let sparkModPromise = null, sparkRendererRef = null;
-  const isMobileLike = /Quest|Android|Mobile|Oculus/i.test(navigator.userAgent || '');
 
   async function ensureSparkEngine() {
     if (!sparkModPromise) sparkModPromise = import('https://sparkjs.dev/releases/spark/0.1.10/spark.module.js').catch(() => import('https://cdn.jsdelivr.net/npm/@sparkjsdev/spark@0.1.10/dist/spark.module.js'));
@@ -1506,7 +1554,7 @@
       try {
         if (!envRoot.children.length) return;
         if (!envCubeRT) {
-          envCubeRT = new THREE.WebGLCubeRenderTarget(64, { generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, type: canHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType });
+          envCubeRT = new THREE.WebGLCubeRenderTarget(64, { generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, type: canHalfFloat && !isMobileLike ? THREE.HalfFloatType : THREE.UnsignedByteType });
           envCubeCam = new THREE.CubeCamera(0.1, 80, envCubeRT); scene.add(envCubeCam);
         }
         let r = 0, g = 0, b = 0, cnt = 0, topR = 0, topG = 0, topB = 0, topCnt = 0;
@@ -1582,16 +1630,16 @@
 
     if ((is360 || String(currentEnv).startsWith('glb:')) && envField.hasCustomImage) {
       globalRealismUniforms.uEnvBounceCol.value.copy(envField.tGround); globalRealismUniforms.uEnvRimCol.value.copy(envField.tRim);
-      globalRealismUniforms.uBounceStrength.value = 0.62; globalRealismUniforms.uRimStrength.value = 0.24;
+      globalRealismUniforms.uBounceStrength.value = 0.65; globalRealismUniforms.uRimStrength.value = 0.34;
     } else if (showMatrix) {
       globalRealismUniforms.uEnvBounceCol.value.setHex(0x10ef84); globalRealismUniforms.uEnvRimCol.value.setHex(0x5effb8);
-      globalRealismUniforms.uBounceStrength.value = 0.90; globalRealismUniforms.uRimStrength.value = 0.68;
+      globalRealismUniforms.uBounceStrength.value = 0.90; globalRealismUniforms.uRimStrength.value = 0.72;
     } else if (showConstruct) {
       globalRealismUniforms.uEnvBounceCol.value.setHex(0xe2e8f0); globalRealismUniforms.uEnvRimCol.value.setHex(0xffffff);
-      globalRealismUniforms.uBounceStrength.value = 0.45; globalRealismUniforms.uRimStrength.value = 0.16;
+      globalRealismUniforms.uBounceStrength.value = 0.45; globalRealismUniforms.uRimStrength.value = 0.24;
     } else {
       globalRealismUniforms.uEnvBounceCol.value.setHex(0x64748b); globalRealismUniforms.uEnvRimCol.value.setHex(0xe0f2fe);
-      globalRealismUniforms.uBounceStrength.value = 0.50; globalRealismUniforms.uRimStrength.value = 0.20;
+      globalRealismUniforms.uBounceStrength.value = 0.55; globalRealismUniforms.uRimStrength.value = 0.32;
     }
     scene.fog = null; syncLightingForEnv(currentEnv);
   }
@@ -1728,7 +1776,7 @@
     if (!target) {
       const splatUrl = await resolveAssetUrl(clean, ['spz', 'sog', 'ply', 'splat'], APP.importedSplats); if (splatUrl) return await setSplatEnvironment(clean);
       const glbUrl = await resolveAssetUrl(clean, ['glb', 'gltf'], APP.importedGLBs); if (glbUrl) return await setGLBEnvironment(clean);
-      const vidUrl = await resolveAssetUrl(clean, ['mp4', 'webm', 'mov'], APP.importedVideos); if (vidUrl) return await set360VideoEnvironment(clean);
+      const vidUrl = await resolveAssetUrl(clean, ['mp4', 'webm', 'mov'], APP.importedVideos); if (vidUrl) return await set360VideoEnvironment(vidUrl);
       const imgUrl = await resolveAssetUrl(clean, ['jpg', 'jpeg', 'png', 'webp'], APP.importedImages); if (imgUrl) return await set360Environment(clean);
       target = 'default';
     }
@@ -1764,80 +1812,49 @@
   const origSpawnAsset = APP.spawnAsset;
   if (typeof origSpawnAsset === 'function' && !origSpawnAsset._splatWrapped) {
     const wrappedSpawn = async function (queryName, opts) {
-      const q = String(queryName || '').trim();
-      const key = q.replace(/\.[^.]+$/, '').toLowerCase();
-      if (/\.(ply|spz|sog|splat|ksplat)(\?|$)/i.test(q) || APP.importedSplats.has(key)) {
-        return await spawnGaussianSplat(q, opts || {});
-      }
+      const q = String(queryName || '').trim(), key = q.replace(/\.[^.]+$/, '').toLowerCase();
+      if (/\.(ply|spz|sog|splat|ksplat)(\?|$)/i.test(q) || APP.importedSplats.has(key)) return await spawnGaussianSplat(q, opts || {});
       const res = await origSpawnAsset.call(this, queryName, opts);
-      if (res && !res.ok) {
-        const splatHit = await resolveAssetUrl(q, ['spz', 'sog', 'ply', 'splat'], APP.importedSplats);
-        if (splatHit) return await spawnGaussianSplat(splatHit, opts || {});
-      }
+      if (res && !res.ok) { const splatHit = await resolveAssetUrl(q, ['spz', 'sog', 'ply', 'splat'], APP.importedSplats); if (splatHit) return await spawnGaussianSplat(splatHit, opts || {}); }
       return res;
     };
-    wrappedSpawn._splatWrapped = true;
-    APP.spawnAsset = wrappedSpawn;
-    APP.spawnAssetByName = wrappedSpawn;
+    wrappedSpawn._splatWrapped = true; APP.spawnAsset = wrappedSpawn; APP.spawnAssetByName = wrappedSpawn;
   }
 
   // ====================================================================
   // 11. JOYSTICK RESIZE + TWO-HAND PINCH-TO-SCALE GESTURE
   // ====================================================================
-  const twoHandScaleState = { active: false, target: null, startDist: 0.25, startScale: 1.0 };
-  const tmpScalePos = new THREE.Vector3();
-
+  const twoHandScaleState = { active: false, target: null, startDist: 0.25, startScale: 1.0 }, tmpScalePos = new THREE.Vector3();
   function findHeldEntity(key, hand) {
-    if (hand?.heldEntity) return hand.heldEntity;
-    if (hand?.grabbed?.group) return hand.grabbed;
-    for (const ent of APP.entities || []) {
-      if (!ent || !ent.group?.parent) continue;
-      if (ent.heldBy === hand || ent.heldBy === key || ent.attachedHandKey === key) return ent;
-    }
+    if (hand?.heldEntity) return hand.heldEntity; if (hand?.grabbed?.group) return hand.grabbed;
+    for (const ent of APP.entities || []) { if (ent && ent.group?.parent && (ent.heldBy === hand || ent.heldBy === key || ent.attachedHandKey === key)) return ent; }
     return null;
   }
-
   function stepObjectScaling(dt) {
     const hands = APP.hands || {}, hL = hands.left, hR = hands.right;
-    const lPinch = Boolean(hL && hL.active && (hL.pinching || hL.trigger));
-    const rPinch = Boolean(hR && hR.active && (hR.pinching || hR.trigger));
+    const lPinch = Boolean(hL && hL.active && (hL.pinching || hL.trigger)), rPinch = Boolean(hR && hR.active && (hR.pinching || hR.trigger));
     if (lPinch && rPinch && hL.pos && hR.pos) {
       const curDist = Math.max(0.05, hL.pos.distanceTo(hR.pos));
       if (!twoHandScaleState.active) {
         let target = findHeldEntity('right', hR) || findHeldEntity('left', hL);
         if (!target && APP.entities?.length) {
-          const mid = tmpScalePos.addVectors(hL.pos, hR.pos).multiplyScalar(0.5);
-          let bestD = 0.85;
-          for (const ent of APP.entities) {
-            if (!ent || !ent.grabbable || !ent.group?.parent) continue;
-            const d = ent.group.position.distanceTo(mid);
-            if (d < bestD) { bestD = d; target = ent; }
-          }
+          const mid = tmpScalePos.addVectors(hL.pos, hR.pos).multiplyScalar(0.5); let bestD = 0.85;
+          for (const ent of APP.entities) { if (!ent || !ent.grabbable || !ent.group?.parent) continue; const d = ent.group.position.distanceTo(mid); if (d < bestD) { bestD = d; target = ent; } }
         }
-        if (target) {
-          twoHandScaleState.active = true; twoHandScaleState.target = target;
-          twoHandScaleState.startDist = curDist; twoHandScaleState.startScale = target.group.scale.x;
-        }
+        if (target) { twoHandScaleState.active = true; twoHandScaleState.target = target; twoHandScaleState.startDist = curDist; twoHandScaleState.startScale = target.group.scale.x; }
       } else if (twoHandScaleState.target && twoHandScaleState.target.group?.parent) {
-        const nextScale = THREE.MathUtils.clamp(twoHandScaleState.startScale * (curDist / Math.max(0.05, twoHandScaleState.startDist)), 0.04, 12.0);
-        twoHandScaleState.target.group.scale.setScalar(nextScale);
+        twoHandScaleState.target.group.scale.setScalar(THREE.MathUtils.clamp(twoHandScaleState.startScale * (curDist / Math.max(0.05, twoHandScaleState.startDist)), 0.04, 12.0));
         if (twoHandScaleState.target.meta) { twoHandScaleState.target.meta._shadowFootprint = null; twoHandScaleState.target.meta._giRadius = null; }
       }
       return;
-    } else {
-      twoHandScaleState.active = false; twoHandScaleState.target = null;
-    }
-
+    } else { twoHandScaleState.active = false; twoHandScaleState.target = null; }
     for (const [key, hand] of Object.entries(hands)) {
-      if (!hand || !hand.active) continue;
-      const axes = hand.gamepad?.axes;
-      if (!axes || !axes.length) continue;
-      const axX = axes.length >= 4 ? Number(axes[2] || 0) : Number(axes[0] || 0);
+      if (!hand || !hand.active || !hand.gamepad?.axes?.length) continue;
+      const axX = hand.gamepad.axes.length >= 4 ? Number(hand.gamepad.axes[2] || 0) : Number(hand.gamepad.axes[0] || 0);
       if (Math.abs(axX) < 0.18) continue;
       const held = findHeldEntity(key, hand);
       if (!held || !held.group) continue;
-      const nextScale = THREE.MathUtils.clamp(held.group.scale.x * Math.exp(axX * 1.45 * dt), 0.04, 12.0);
-      held.group.scale.setScalar(nextScale);
+      held.group.scale.setScalar(THREE.MathUtils.clamp(held.group.scale.x * Math.exp(axX * 1.45 * dt), 0.04, 12.0));
       if (held.meta) { held.meta._shadowFootprint = null; held.meta._giRadius = null; }
     }
   }
@@ -1846,7 +1863,6 @@
   // 12. REALISM TOGGLE + OPTICS CONTROLS + ENVIRONMENT / SPLAT PICKER UI
   // ====================================================================
   let realismBtn = null, envBtn = null, envMenu = null;
-
   function updateEnvPickerUI() {
     if (envBtn) {
       const inXR = Boolean(renderer && renderer.xr && renderer.xr.isPresenting);
@@ -1854,25 +1870,14 @@
       envBtn.textContent = 'Env: ' + (currentEnv.length > 18 ? currentEnv.slice(0, 17) + '…' : currentEnv);
     }
   }
-
   function populateEnvMenu() {
-    if (!envMenu) return;
-    envMenu.innerHTML = '';
-    const addHeader = (txt) => {
-      const h = document.createElement('div'); h.textContent = txt;
-      Object.assign(h.style, { fontSize: '10px', textTransform: 'uppercase', color: '#94a3b8', fontWeight: '700', padding: '6px 8px 2px' });
-      envMenu.appendChild(h);
-    };
+    if (!envMenu) return; envMenu.innerHTML = '';
+    const addHeader = (txt) => { const h = document.createElement('div'); h.textContent = txt; Object.assign(h.style, { fontSize: '10px', textTransform: 'uppercase', color: '#94a3b8', fontWeight: '700', padding: '6px 8px 2px' }); envMenu.appendChild(h); };
     const addRow = (label, active, onEnvClick, onSpawnClick) => {
       const row = document.createElement('div'); row.style.cssText = 'display:flex;align-items:center;gap:4px;';
       const b = document.createElement('button'); b.type = 'button'; b.textContent = label;
-      Object.assign(b.style, {
-        flex: '1', textAlign: 'left', padding: '6px 9px', borderRadius: '7px', border: 'none',
-        background: active ? 'rgba(0, 230, 130, 0.22)' : 'transparent', color: active ? '#6ee7b7' : '#e2e8f0',
-        fontSize: '12px', fontWeight: '600', cursor: 'pointer', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'
-      });
-      b.onmouseenter = () => { if (!active) b.style.background = 'rgba(255,255,255,0.08)'; };
-      b.onmouseleave = () => { if (!active) b.style.background = 'transparent'; };
+      Object.assign(b.style, { flex: '1', textAlign: 'left', padding: '6px 9px', borderRadius: '7px', border: 'none', background: active ? 'rgba(0, 230, 130, 0.22)' : 'transparent', color: active ? '#6ee7b7' : '#e2e8f0', fontSize: '12px', fontWeight: '600', cursor: 'pointer', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' });
+      b.onmouseenter = () => { if (!active) b.style.background = 'rgba(255,255,255,0.08)'; }; b.onmouseleave = () => { if (!active) b.style.background = 'transparent'; };
       b.onclick = async (e) => { e.stopPropagation(); envMenu.style.display = 'none'; await onEnvClick(); };
       row.appendChild(b);
       if (onSpawnClick) {
@@ -1883,50 +1888,29 @@
       }
       envMenu.appendChild(row);
     };
-
     addHeader('Optics & Realism Controls');
     addRow('Motion Blur: ' + (xrPostState.motionBlurEnabled ? 'ON' : 'OFF'), xrPostState.motionBlurEnabled, () => { xrPostState.motionBlurEnabled = !xrPostState.motionBlurEnabled; });
     addRow('Depth of Field (DOF): ' + (xrPostState.dofEnabled ? 'ON' : 'OFF'), xrPostState.dofEnabled, () => { xrPostState.dofEnabled = !xrPostState.dofEnabled; });
-
     addHeader('Built-in Environments');
     addRow('Default Studio / AR', currentEnv === 'default', () => setEnvironment('default'));
     addRow('Matrix Black', currentEnv === 'matrix_black', () => setEnvironment('matrix_black'));
     addRow('Construct Gray', currentEnv === 'construct_gray', () => setEnvironment('construct_gray'));
-
     const splats = APP.importedSplats ? Array.from(APP.importedSplats.values()) : [];
-    if (splats.length) {
-      addHeader('Gaussian Splats / PLY (/assets/)');
-      for (const rec of splats) addRow('✨ ' + rec.name, currentEnv === 'splat:' + rec.cleanName, () => setSplatEnvironment(rec.cleanName), () => spawnGaussianSplat(rec.cleanName));
-    }
+    if (splats.length) { addHeader('Gaussian Splats / PLY (/assets/)'); for (const rec of splats) addRow('✨ ' + rec.name, currentEnv === 'splat:' + rec.cleanName, () => setSplatEnvironment(rec.cleanName), () => spawnGaussianSplat(rec.cleanName)); }
     const glbs = APP.importedGLBs ? Array.from(APP.importedGLBs.values()) : [];
-    if (glbs.length) {
-      addHeader('GLB Scenes (/assets/)');
-      for (const rec of glbs) addRow('🌐 ' + rec.name, currentEnv === 'glb:' + rec.cleanName, () => setGLBEnvironment(rec.cleanName));
-    }
+    if (glbs.length) { addHeader('GLB Scenes (/assets/)'); for (const rec of glbs) addRow('🌐 ' + rec.name, currentEnv === 'glb:' + rec.cleanName, () => setGLBEnvironment(rec.cleanName)); }
     const imgs = APP.importedImages ? Array.from(APP.importedImages.values()) : [];
-    if (imgs.length) {
-      addHeader('360° Sky Photos (/assets/)');
-      for (const rec of imgs) addRow('🖼️ ' + rec.name, currentEnv === '360:' + rec.cleanName, () => set360Environment(rec.cleanName));
-    }
+    if (imgs.length) { addHeader('360° Sky Photos (/assets/)'); for (const rec of imgs) addRow('🖼️ ' + rec.name, currentEnv === '360:' + rec.cleanName, () => set360Environment(rec.cleanName)); }
     const vids = APP.importedVideos ? Array.from(APP.importedVideos.values()) : [];
-    if (vids.length) {
-      addHeader('360° Videos (/assets/)');
-      for (const rec of vids) addRow('🎬 ' + rec.name, currentEnv === '360:' + rec.cleanName, () => set360VideoEnvironment(rec.cleanName));
-    }
-
+    if (vids.length) { addHeader('360° Videos (/assets/)'); for (const rec of vids) addRow('🎬 ' + rec.name, currentEnv === '360:' + rec.cleanName, () => set360VideoEnvironment(rec.cleanName)); }
     const sep = document.createElement('div'); sep.style.cssText = 'height:1px;background:rgba(255,255,255,0.12);margin:6px 0;'; envMenu.appendChild(sep);
     const mkFileBtn = (txt, bg, col, onPick) => {
       const lbl = document.createElement('label'); lbl.textContent = txt;
       Object.assign(lbl.style, { display: 'block', padding: '6px 9px', marginTop: '4px', borderRadius: '7px', background: bg, color: col, fontSize: '11px', fontWeight: '700', cursor: 'pointer', textAlign: 'center' });
       const inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.glb,.gltf,.ply,.spz,.sog,.splat,.ksplat,.jpg,.jpeg,.png,.webp,.mp4,.webm'; inp.style.display = 'none';
-      inp.onchange = async (e) => {
-        const f = e.target.files?.[0]; if (!f) return;
-        envMenu.style.display = 'none';
-        await onPick(f.name, f.name.replace(/\.[^.]+$/, '').toLowerCase().trim(), URL.createObjectURL(f));
-      };
+      inp.onchange = async (e) => { const f = e.target.files?.[0]; if (!f) return; envMenu.style.display = 'none'; await onPick(f.name, f.name.replace(/\.[^.]+$/, '').toLowerCase().trim(), URL.createObjectURL(f)); };
       lbl.appendChild(inp); envMenu.appendChild(lbl);
     };
-
     mkFileBtn('+ Set Local File as Env (.glb/.ply/.spz/.sog/360°)', 'rgba(56, 189, 248, 0.16)', '#7dd3fc', async (name, clean, url) => {
       if (/\.(ply|spz|sog|splat|ksplat)$/i.test(name)) { APP.importedSplats.set(clean, { name, cleanName: clean, url, ext: name.split('.').pop().toLowerCase() }); await setSplatEnvironment(url); }
       else if (/\.(glb|gltf)$/i.test(name)) { APP.importedGLBs?.set(clean, { name, cleanName: clean, url, ext: 'glb' }); await setGLBEnvironment(url); }
@@ -1937,13 +1921,10 @@
       APP.importedSplats.set(clean, { name, cleanName: clean, url, ext: name.split('.').pop().toLowerCase() }); await spawnGaussianSplat(url);
     });
   }
-
   function updateRealismButtonUI() {
-    updateEnvPickerUI();
-    if (!realismBtn) return;
+    updateEnvPickerUI(); if (!realismBtn) return;
     const inXR = Boolean(renderer && renderer.xr && renderer.xr.isPresenting);
-    realismBtn.style.display = inXR ? 'none' : 'flex';
-    realismBtn.setAttribute('aria-pressed', realismEnabled ? 'true' : 'false');
+    realismBtn.style.display = inXR ? 'none' : 'flex'; realismBtn.setAttribute('aria-pressed', realismEnabled ? 'true' : 'false');
     if (realismEnabled) {
       realismBtn.style.borderColor = 'rgba(0, 230, 130, 0.65)'; realismBtn.style.background = 'rgba(6, 20, 15, 0.80)'; realismBtn.style.color = '#d1fae5';
       realismBtn.innerHTML = '<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#00e682;box-shadow:0 0 8px #00e682;"></span><span>Photo Realism: ON</span>';
@@ -1952,59 +1933,35 @@
       realismBtn.innerHTML = '<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#64748b;"></span><span>Photo Realism: OFF</span>';
     }
   }
-
   function createRealismToggleButton() {
     ['wxr-realism-toggle-btn', 'wxr-env-picker-btn', 'wxr-env-picker-menu'].forEach((id) => { const el = document.getElementById(id); if (el?.parentNode) el.parentNode.removeChild(el); });
     if (!document.body) return;
     const eBtn = document.createElement('button'); eBtn.id = 'wxr-env-picker-btn'; eBtn.type = 'button'; eBtn.title = 'Choose Environment & Optics';
-    Object.assign(eBtn.style, {
-      position: 'fixed', bottom: '56px', right: '16px', zIndex: '9999', display: 'flex', alignItems: 'center', gap: '6px', padding: '7px 12px',
-      borderRadius: '999px', border: '1px solid rgba(56, 189, 248, 0.55)', background: 'rgba(10, 18, 30, 0.82)',
-      backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)', color: '#e0f2fe', fontFamily: 'system-ui, -apple-system, sans-serif',
-      fontSize: '12px', fontWeight: '600', cursor: 'pointer', boxShadow: '0 4px 16px rgba(0,0,0,0.4)', userSelect: 'none'
-    });
+    Object.assign(eBtn.style, { position: 'fixed', bottom: '56px', right: '16px', zIndex: '9999', display: 'flex', alignItems: 'center', gap: '6px', padding: '7px 12px', borderRadius: '999px', border: '1px solid rgba(56, 189, 248, 0.55)', background: 'rgba(10, 18, 30, 0.82)', backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)', color: '#e0f2fe', fontFamily: 'system-ui, -apple-system, sans-serif', fontSize: '12px', fontWeight: '600', cursor: 'pointer', boxShadow: '0 4px 16px rgba(0,0,0,0.4)', userSelect: 'none' });
     const menu = document.createElement('div'); menu.id = 'wxr-env-picker-menu';
-    Object.assign(menu.style, {
-      position: 'fixed', bottom: '94px', right: '16px', zIndex: '10000', display: 'none', flexDirection: 'column', gap: '2px',
-      minWidth: '250px', maxHeight: '380px', overflowY: 'auto', padding: '8px', borderRadius: '12px', border: '1px solid rgba(56, 189, 248, 0.45)',
-      background: 'rgba(8, 15, 26, 0.94)', backdropFilter: 'blur(12px)', WebkitBackdropFilter: 'blur(12px)',
-      boxShadow: '0 10px 30px rgba(0,0,0,0.55)', fontFamily: 'system-ui, -apple-system, sans-serif'
-    });
-    eBtn.addEventListener('click', async (e) => {
-      e.stopPropagation(); if (menu.style.display === 'flex') { menu.style.display = 'none'; return; }
-      await scanExtendedRepoAssets(); populateEnvMenu(); menu.style.display = 'flex';
-    });
+    Object.assign(menu.style, { position: 'fixed', bottom: '94px', right: '16px', zIndex: '10000', display: 'none', flexDirection: 'column', gap: '2px', minWidth: '250px', maxHeight: '380px', overflowY: 'auto', padding: '8px', borderRadius: '12px', border: '1px solid rgba(56, 189, 248, 0.45)', background: 'rgba(8, 15, 26, 0.94)', backdropFilter: 'blur(12px)', WebkitBackdropFilter: 'blur(12px)', boxShadow: '0 10px 30px rgba(0,0,0,0.55)', fontFamily: 'system-ui, -apple-system, sans-serif' });
+    eBtn.addEventListener('click', async (e) => { e.stopPropagation(); if (menu.style.display === 'flex') { menu.style.display = 'none'; return; } await scanExtendedRepoAssets(); populateEnvMenu(); menu.style.display = 'flex'; });
     document.body.appendChild(menu); document.body.appendChild(eBtn); envBtn = eBtn; envMenu = menu;
-
     const btn = document.createElement('button'); btn.id = 'wxr-realism-toggle-btn'; btn.type = 'button'; btn.title = 'Toggle Visual Realism Engine';
-    Object.assign(btn.style, {
-      position: 'fixed', bottom: '16px', right: '16px', zIndex: '9999', display: 'flex', alignItems: 'center', gap: '8px', padding: '8px 13px',
-      borderRadius: '999px', border: '1px solid rgba(0, 230, 130, 0.65)', background: 'rgba(6, 20, 15, 0.80)',
-      backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)', color: '#d1fae5', fontFamily: 'system-ui, -apple-system, sans-serif',
-      fontSize: '12px', fontWeight: '600', letterSpacing: '0.02em', cursor: 'pointer', boxShadow: '0 4px 16px rgba(0,0,0,0.4)', userSelect: 'none'
-    });
+    Object.assign(btn.style, { position: 'fixed', bottom: '16px', right: '16px', zIndex: '9999', display: 'flex', alignItems: 'center', gap: '8px', padding: '8px 13px', borderRadius: '999px', border: '1px solid rgba(0, 230, 130, 0.65)', background: 'rgba(6, 20, 15, 0.80)', backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)', color: '#d1fae5', fontFamily: 'system-ui, -apple-system, sans-serif', fontSize: '12px', fontWeight: '600', letterSpacing: '0.02em', cursor: 'pointer', boxShadow: '0 4px 16px rgba(0,0,0,0.4)', userSelect: 'none' });
     btn.addEventListener('click', (e) => { e.stopPropagation(); toggleRealism(); });
     document.body.appendChild(btn); realismBtn = btn; updateRealismButtonUI();
   }
-
   function setRealism(enabled) {
     realismEnabled = Boolean(enabled); diag.realismEnabled = realismEnabled;
     const val = realismEnabled ? 1.0 : 0.0;
-    globalRealismUniforms.uRealism.value = val; skyUniforms.uRealism.value = val;
-    studioDeck.uniforms.uRealism.value = val; matrixDeck.uniforms.uRealism.value = val; constructDeck.uniforms.uRealism.value = val;
+    globalRealismUniforms.uRealism.value = val; skyUniforms.uRealism.value = val; studioDeck.uniforms.uRealism.value = val; matrixDeck.uniforms.uRealism.value = val; constructDeck.uniforms.uRealism.value = val;
     if (!realismEnabled && renderer && origRendererState) {
       renderer.toneMapping = origRendererState.toneMapping; renderer.toneMappingExposure = origRendererState.toneMappingExposure;
       if (renderer.shadowMap) { renderer.shadowMap.enabled = origRendererState.shadowEnabled; renderer.shadowMap.type = origRendererState.shadowType; }
       diag.toneMapping = 'default';
     } else if (realismEnabled) scanAndPatchSceneMaterials();
-    camHist[0].hasPrev = false; camHist[1].hasPrev = false; desktopHist.hasPrev = false;
+    resetMotionHistory();
     applyEnvironmentIBL(currentEnv, String(currentEnv).startsWith('360:') ? skyUniforms.uTex360B.value : null);
     syncFloorVisibility(envTransition.active ? skyUniforms.uProgress.value : 1.0);
     updateContactShadows(); updateRealismButtonUI();
-    APP.emit?.('visual:realism_changed', realismEnabled);
-    return realismEnabled;
+    APP.emit?.('visual:realism_changed', realismEnabled); return realismEnabled;
   }
-
   function toggleRealism() { return setRealism(!realismEnabled); }
   function setSmokeClouds(enabled) { smokeEnabled = Boolean(enabled); syncFloorVisibility(envTransition.active ? skyUniforms.uProgress.value : 1.0); return smokeEnabled; }
 
@@ -2025,7 +1982,6 @@
   const genLight = new THREE.PointLight(0x00f0b4, 1.5, 3.2);
   genGroup.add(genOuterMesh, genInnerMesh, genRingA, genRingB, genScanRing, genPts, genLight);
   genGroup.traverse((n) => { n.userData.skipRealism = true; });
-
   let genActive = false, genCount = 0;
   function startGenerationFX(label) {
     genCount++; if (!genGroup.parent) scene.add(genGroup);
@@ -2034,55 +1990,27 @@
     if (APP.headFwd && APP.headFwd.lengthSq() > 0.01) hf.copy(APP.headFwd); else if (APP.camera) APP.camera.getWorldDirection(hf);
     const flat = new THREE.Vector3(hf.x, 0, hf.z).normalize(); if (flat.lengthSq() < 0.01) flat.set(0, 0, -1);
     genGroup.position.copy(hp).addScaledVector(flat, 1.15); genGroup.position.y = Math.max(0.88, hp.y - 0.12);
-    genGroup.visible = true; genActive = true; APP.bot?.onGenerationState?.(true, genGroup.position, label);
-    return genGroup.position.clone();
+    genGroup.visible = true; genActive = true; APP.bot?.onGenerationState?.(true, genGroup.position, label); return genGroup.position.clone();
   }
-  function stopGenerationFX() {
-    genCount = Math.max(0, genCount - 1);
-    if (genCount === 0) { genActive = false; genGroup.visible = false; APP.bot?.onGenerationState?.(false); }
-  }
-
+  function stopGenerationFX() { genCount = Math.max(0, genCount - 1); if (genCount === 0) { genActive = false; genGroup.visible = false; APP.bot?.onGenerationState?.(false); } }
   function patchMaterialWithMatrixShader(mat) {
     if (!mat || typeof mat.onBeforeCompile !== 'function') return null;
     if (mat.userData && mat.userData.proMatrixUniforms) return mat.userData.proMatrixUniforms;
     patchMaterialWithRealismShader(mat);
     const uniforms = { uDissolve: { value: 0.0 }, uDissolveMode: { value: 0.0 }, uMinY: { value: 0.0 }, uMaxY: { value: 1.0 }, uTime: { value: 0.0 }, uMatrixGreen: { value: new THREE.Color(0x00ff95) }, uMatrixCyan: { value: new THREE.Color(0x38bdf8) }, uGlyphTex: { value: matrixGlyphTex } };
     const prevCompile = mat.onBeforeCompile, prevKey = typeof mat.customProgramCacheKey === 'function' ? mat.customProgramCacheKey() : '';
-    mat.customProgramCacheKey = function () { return (prevKey ? prevKey + '|' : '') + 'wxr_pro_matrix_v15'; };
+    mat.customProgramCacheKey = function () { return (prevKey ? prevKey + '|' : '') + 'wxr_pro_matrix_v16'; };
     mat.onBeforeCompile = function (shader, r) {
       if (prevCompile && prevCompile !== mat.onBeforeCompile) { try { prevCompile.call(mat, shader, r); } catch (_) {} }
       Object.assign(shader.uniforms, uniforms);
       shader.vertexShader = shader.vertexShader.replace('void main() {', 'varying vec3 vProMtxPos;\nvoid main() {').replace('#include <project_vertex>', '#include <project_vertex>\nvProMtxPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
-      const fragHeader = [
-        'uniform float uDissolve, uDissolveMode, uMinY, uMaxY, uTime; uniform vec3 uMatrixGreen, uMatrixCyan; uniform sampler2D uGlyphTex; varying vec3 vProMtxPos;',
-        'float proHash(vec3 p){ p=fract(p*vec3(443.897,441.423,437.195)); p+=dot(p,p.yzx+19.19); return fract((p.x+p.y)*p.z); }',
-        'float proNoise(vec3 p){ vec3 i=floor(p),f=fract(p); f=f*f*(3.0-2.0*f); return mix(mix(mix(proHash(i),proHash(i+vec3(1,0,0)),f.x),mix(proHash(i+vec3(0,1,0)),proHash(i+vec3(1,1,0)),f.x),f.y),mix(mix(proHash(i+vec3(0,0,1)),proHash(i+vec3(1,0,1)),f.x),mix(proHash(i+vec3(0,1,1)),proHash(i+vec3(1,1,1)),f.x),f.y),f.z); }',
-        'float proMicroGrid(vec3 p,float s){ vec3 f=abs(fract(p*s)-0.5); return 1.0-smoothstep(0.45,0.5,min(min(f.x,f.y),f.z)); }',
-        'float proSampleObjGlyph(vec3 wp,float t){ vec2 uv=vec2(wp.x+wp.z,wp.y)*28.0, id=floor(uv), cell=clamp(fract(uv),0.08,0.92); float gi=floor(proHash(vec3(id,floor(t*7.0+id.x*0.7+id.y*1.3)))*64.0); return texture2D(uGlyphTex,(vec2(mod(gi,8.0),floor(gi/8.0))+cell)/8.0).r; }',
-        'void main() {'
-      ].join('\n');
-      const fragDiscard = [
-        '#include <clipping_planes_fragment>',
-        'float proSeam=0.0, proHoloBand=0.0, proGrid=0.0, proGlyph=0.0;',
-        'if (uDissolve > 0.002) {',
-        '  float hNorm=clamp((vProMtxPos.y-uMinY)/max(0.04,uMaxY-uMinY),0.0,1.0), n=proNoise(vProMtxPos*14.0+vec3(0.0,uTime*0.55,0.0));',
-        '  proGrid=proMicroGrid(vProMtxPos,38.0); proGlyph=proSampleObjGlyph(vProMtxPos,uTime);',
-        '  if (uDissolveMode < 0.5) { float delta=(hNorm+(n-0.5)*0.14)-mix(-0.18,1.18,1.0-uDissolve); if(delta>0.16) discard; if(delta>0.015&&proGlyph<0.18&&proGrid<0.25) discard; proHoloBand=smoothstep(0.16,0.0,max(0.0,delta))*step(0.01,delta); proSeam=1.0-smoothstep(0.0,0.032,abs(delta)); }',
-        '  else { float delta=(n*0.62+(1.0-hNorm)*0.38)-mix(-0.10,1.10,uDissolve); if(delta<0.0) discard; proHoloBand=1.0-smoothstep(0.0,0.14,delta); proSeam=1.0-smoothstep(0.0,0.045,delta); }',
-        '}'
-      ].join('\n');
-      const fragColor = [
-        'if (uDissolve > 0.002 && (proSeam > 0.005 || proHoloBand > 0.005)) {',
-        '  vec3 holoCol = mix(uMatrixGreen, uMatrixCyan, proGrid * 0.6);',
-        '  gl_FragColor.rgb = mix(gl_FragColor.rgb, holoCol * 0.25, clamp(proHoloBand * 0.75, 0.0, 0.85)) + holoCol * (proGlyph * 1.45 + proGrid * 0.95) * proHoloBand + mix(uMatrixCyan, vec3(0.88, 1.0, 0.96), pow(proSeam, 2.0)) * (proSeam * 2.4);',
-        '}',
-        '#include <dithering_fragment>'
-      ].join('\n');
+      const fragHeader = ['uniform float uDissolve, uDissolveMode, uMinY, uMaxY, uTime; uniform vec3 uMatrixGreen, uMatrixCyan; uniform sampler2D uGlyphTex; varying vec3 vProMtxPos;', 'float proHash(vec3 p){ p=fract(p*vec3(443.897,441.423,437.195)); p+=dot(p,p.yzx+19.19); return fract((p.x+p.y)*p.z); }', 'float proNoise(vec3 p){ vec3 i=floor(p),f=fract(p); f=f*f*(3.0-2.0*f); return mix(mix(mix(proHash(i),proHash(i+vec3(1,0,0)),f.x),mix(proHash(i+vec3(0,1,0)),proHash(i+vec3(1,1,0)),f.x),f.y),mix(mix(proHash(i+vec3(0,0,1)),proHash(i+vec3(1,0,1)),f.x),mix(proHash(i+vec3(0,1,1)),proHash(i+vec3(1,1,1)),f.x),f.y),f.z); }', 'float proMicroGrid(vec3 p,float s){ vec3 f=abs(fract(p*s)-0.5); return 1.0-smoothstep(0.45,0.5,min(min(f.x,f.y),f.z)); }', 'float proSampleObjGlyph(vec3 wp,float t){ vec2 uv=vec2(wp.x+wp.z,wp.y)*28.0, id=floor(uv), cell=clamp(fract(uv),0.08,0.92); float gi=floor(proHash(vec3(id,floor(t*7.0+id.x*0.7+id.y*1.3)))*64.0); return texture2D(uGlyphTex,(vec2(mod(gi,8.0),floor(gi/8.0))+cell)/8.0).r; }', 'void main() {'].join('\n');
+      const fragDiscard = ['#include <clipping_planes_fragment>', 'float proSeam=0.0, proHoloBand=0.0, proGrid=0.0, proGlyph=0.0;', 'if (uDissolve > 0.002) { float hNorm=clamp((vProMtxPos.y-uMinY)/max(0.04,uMaxY-uMinY),0.0,1.0), n=proNoise(vProMtxPos*14.0+vec3(0.0,uTime*0.55,0.0)); proGrid=proMicroGrid(vProMtxPos,38.0); proGlyph=proSampleObjGlyph(vProMtxPos,uTime); if (uDissolveMode < 0.5) { float delta=(hNorm+(n-0.5)*0.14)-mix(-0.18,1.18,1.0-uDissolve); if(delta>0.16) discard; if(delta>0.015&&proGlyph<0.18&&proGrid<0.25) discard; proHoloBand=smoothstep(0.16,0.0,max(0.0,delta))*step(0.01,delta); proSeam=1.0-smoothstep(0.0,0.032,abs(delta)); } else { float delta=(n*0.62+(1.0-hNorm)*0.38)-mix(-0.10,1.10,uDissolve); if(delta<0.0) discard; proHoloBand=1.0-smoothstep(0.0,0.14,delta); proSeam=1.0-smoothstep(0.0,0.045,delta); } }'].join('\n');
+      const fragColor = ['if (uDissolve > 0.002 && (proSeam > 0.005 || proHoloBand > 0.005)) { vec3 holoCol = mix(uMatrixGreen, uMatrixCyan, proGrid * 0.6); gl_FragColor.rgb = mix(gl_FragColor.rgb, holoCol * 0.25, clamp(proHoloBand * 0.75, 0.0, 0.85)) + holoCol * (proGlyph * 1.45 + proGrid * 0.95) * proHoloBand + mix(uMatrixCyan, vec3(0.88, 1.0, 0.96), pow(proSeam, 2.0)) * (proSeam * 2.4); }', '#include <dithering_fragment>'].join('\n');
       shader.fragmentShader = shader.fragmentShader.replace('void main() {', fragHeader).replace('#include <clipping_planes_fragment>', fragDiscard).replace('#include <dithering_fragment>', fragColor);
     };
     mat.userData = mat.userData || {}; mat.userData.proMatrixUniforms = uniforms; mat.needsUpdate = true; return uniforms;
   }
-
   function collectAndPatchUniforms(rootObj, opts) {
     if (!rootObj) return [];
     const list = [], clonedMap = new Map(); rootObj.updateMatrixWorld(true);
@@ -2094,11 +2022,7 @@
         let m = mats[i]; if (!m) continue;
         if (!m.userData || m.userData.proMatrixOwner !== rootObj.uuid) {
           if (clonedMap.has(m)) m = clonedMap.get(m);
-          else {
-            const baseM = convertUnlitIfEligible(node, m, !node.userData?.keepBasic), c = (baseM !== m) ? baseM : m.clone();
-            c.userData = Object.assign({}, c.userData || {}, { proMatrixOwner: rootObj.uuid }); delete c.userData.realPatched; delete c.userData.proMatrixUniforms;
-            clonedMap.set(m, c); m = c;
-          }
+          else { const baseM = convertUnlitIfEligible(node, m, !node.userData?.keepBasic), c = (baseM !== m) ? baseM : m.clone(); c.userData = Object.assign({}, c.userData || {}, { proMatrixOwner: rootObj.uuid }); delete c.userData.realPatched; delete c.userData.proMatrixUniforms; clonedMap.set(m, c); m = c; }
         }
         const u = patchMaterialWithMatrixShader(m);
         if (u) { u.uMinY.value = minY; u.uMaxY.value = maxY; if (typeof opts.mode === 'number') u.uDissolveMode.value = opts.mode; if (typeof opts.progress === 'number') u.uDissolve.value = opts.progress; list.push(u); }
@@ -2112,7 +2036,7 @@
   const activeAnims = [], activeBeams = [], activeSparkBursts = [];
   function spawnVolumetricScanner(centerPos, radius, minY, maxY, reverse, duration) {
     const r = Math.max(0.14, radius * 1.12), uniforms = { uProgress: { value: 0.0 }, uColor: { value: new THREE.Color(0x00ff9d) } };
-    const mat = new THREE.ShaderMaterial({ uniforms, transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, vertexShader: 'varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }', fragmentShader: 'uniform float uProgress; uniform vec3 uColor; varying vec2 vUv; void main(){ float band=exp(-pow((vUv.y-0.5)*6.0,2.0)), razor=exp(-pow((vUv.y-0.5)*34.0,2.0)); gl_FragColor=vec4(mix(uColor,vec3(0.88,1.0,0.96),razor),(band*0.28+razor*0.92)*sin(uProgress*3.14159265)); }' });
+    const mat = new THREE.ShaderMaterial({ uniforms, transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, vertexShader: 'varying vec2 vUv;\nvoid main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }', fragmentShader: 'uniform float uProgress; uniform vec3 uColor; varying vec2 vUv;\nvoid main(){ float band=exp(-pow((vUv.y-0.5)*6.0,2.0)), razor=exp(-pow((vUv.y-0.5)*34.0,2.0)); gl_FragColor=vec4(mix(uColor,vec3(0.88,1.0,0.96),razor),(band*0.28+razor*0.92)*sin(uProgress*3.14159265)); }' });
     const mesh = new THREE.Mesh(new THREE.CylinderGeometry(r, r, 0.11, 48, 1, true), mat);
     mesh.position.set(centerPos.x, reverse ? maxY : minY, centerPos.z); mesh.userData.skipRealism = true; scene.add(mesh);
     activeBeams.push({ mesh, uniforms, age: 0, duration: duration || 2.0, minY, maxY, reverse: !!reverse });
@@ -2123,7 +2047,7 @@
     for (let i = 0; i < count; i++) { positions[i * 3] = centerPos.x + (Math.random() - 0.5) * sx; positions[i * 3 + 1] = centerPos.y + (Math.random() - 0.5) * sy; positions[i * 3 + 2] = centerPos.z + (Math.random() - 0.5) * sz; phases[i] = Math.random() * 6.283; speeds[i] = (isDissolve ? 0.16 : 0.12) + Math.random() * 0.24; }
     const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.BufferAttribute(positions, 3)); geo.setAttribute('aPhase', new THREE.BufferAttribute(phases, 1));
     const uniforms = { uAlpha: { value: 1.0 }, uTime: { value: 0.0 }, uSize: { value: 8.5 * (window.devicePixelRatio || 1) } };
-    const mat = new THREE.ShaderMaterial({ uniforms, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, vertexShader: 'attribute float aPhase; uniform float uSize; varying float vPhase; void main(){ vPhase=aPhase; vec4 mv=modelViewMatrix*vec4(position,1.0); gl_PointSize=clamp(uSize/max(0.35,-mv.z),1.5,7.5); gl_Position=projectionMatrix*mv; }', fragmentShader: 'uniform float uAlpha, uTime; varying float vPhase; void main(){ float d=length(gl_PointCoord-vec2(0.5))*2.0; if(d>1.0) discard; float core=pow(1.0-d,3.2); gl_FragColor=vec4(mix(vec3(0.0,0.95,0.62),vec3(0.85,1.0,0.96),core),core*(0.6+0.4*sin(uTime*10.0+vPhase))*uAlpha); }' });
+    const mat = new THREE.ShaderMaterial({ uniforms, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, vertexShader: 'attribute float aPhase; uniform float uSize; varying float vPhase;\nvoid main(){ vPhase=aPhase; vec4 mv=modelViewMatrix*vec4(position,1.0); gl_PointSize=clamp(uSize/max(0.35,-mv.z),1.5,7.5); gl_Position=projectionMatrix*mv; }', fragmentShader: 'uniform float uAlpha, uTime; varying float vPhase;\nvoid main(){ float d=length(gl_PointCoord-vec2(0.5))*2.0; if(d>1.0) discard; float core=pow(1.0-d,3.2); gl_FragColor=vec4(mix(vec3(0.0,0.95,0.62),vec3(0.85,1.0,0.96),core),core*(0.6+0.4*sin(uTime*10.0+vPhase))*uAlpha); }' });
     const pts = new THREE.Points(geo, mat); pts.frustumCulled = false; pts.userData.skipRealism = true; scene.add(pts);
     activeSparkBursts.push({ points: pts, uniforms, speeds, phases, isDissolve: !!isDissolve, age: 0, duration: duration || 2.0 });
   }
@@ -2160,10 +2084,9 @@
   // ====================================================================
   // 14. PER-FRAME UPDATE (OPTICS, ADAPTIVE QUALITY, ENV LIGHT & SCALING)
   // ====================================================================
-  let emaDt = 0.0167, lastMatScan = 0, lastDiagLog = 0, hasMotionDiagHist = false;
+  let emaDt = 0.0167, lastMatScan = 0, lastDiagLog = 0;
   const focusRaycaster = new THREE.Raycaster();
-  const tmpCamPos = new THREE.Vector3(), tmpCamPosB = new THREE.Vector3(), tmpCamDir = new THREE.Vector3();
-  const tmpQuat = new THREE.Quaternion(), tmpPrevCamPos = new THREE.Vector3(), tmpPrevCamQuat = new THREE.Quaternion();
+  const tmpCamPos = new THREE.Vector3(), tmpCamPosB = new THREE.Vector3(), tmpCamDir = new THREE.Vector3(), tmpQuat = new THREE.Quaternion();
 
   function getActiveCameraInfo(cam) {
     if (cam && cam.isArrayCamera && cam.cameras && cam.cameras.length > 0) {
@@ -2177,11 +2100,18 @@
     tmpCamDir.normalize();
   }
 
+  function resetMotionHistory() {
+    camHist[0].hasPrev = false; camHist[1].hasPrev = false; desktopHist.hasPrev = false;
+    poseTracker.xr.hasPrev = false; poseTracker.desktop.hasPrev = false;
+    poseTracker.xr.rotVel.set(0, 0); poseTracker.xr.transVel.set(0, 0); poseTracker.xr.rollVel = 0;
+    poseTracker.desktop.rotVel.set(0, 0); poseTracker.desktop.transVel.set(0, 0); poseTracker.desktop.rollVel = 0;
+  }
+
   function updateXRCameraOptics(activeCam, delta, now) {
     emaDt = emaDt * 0.92 + delta * 0.08;
-    if (emaDt > 0.025) { xrPostState.qualityScale = 0.62; xrPostState.desktopQualityScale = 0.72; xrPostState.tapMode = 1; }
-    else if (emaDt > 0.019) { xrPostState.qualityScale = 0.72; xrPostState.desktopQualityScale = 0.84; xrPostState.tapMode = 1; }
-    else { xrPostState.qualityScale = 0.80; xrPostState.desktopQualityScale = 0.92; xrPostState.tapMode = 0; }
+    if (emaDt > 0.025) { xrPostState.qualityScale = 0.60; xrPostState.desktopQualityScale = 0.72; }
+    else if (emaDt > 0.019) { xrPostState.qualityScale = 0.68; xrPostState.desktopQualityScale = 0.80; }
+    else { xrPostState.qualityScale = 0.75; xrPostState.desktopQualityScale = 0.88; }
     if (!activeCam) return;
     if (realismEnabled && xrPostState.dofEnabled && xrPostState.autoFocus && now - xrPostState.lastFocusRayTime > 0.14) {
       xrPostState.lastFocusRayTime = now;
@@ -2197,9 +2127,6 @@
     }
     xrPostState.focusDist += (xrPostState.targetFocusDist - xrPostState.focusDist) * Math.min(1, delta * 7.5);
     diag.focusDist = Number(xrPostState.focusDist.toFixed(2));
-    if (hasMotionDiagHist) diag.motionMag = Number((tmpCamPos.distanceTo(tmpPrevCamPos) * 10 + (1.0 - Math.abs(tmpQuat.dot(tmpPrevCamQuat))) * 180).toFixed(4));
-    else hasMotionDiagHist = true;
-    tmpPrevCamPos.copy(tmpCamPos); tmpPrevCamQuat.copy(tmpQuat);
   }
 
   function update(dt, elapsed) {
@@ -2292,7 +2219,6 @@
       updateContactShadows(); lastGiProbeTs = 0; updateMutualGIProbes(performance.now() * 0.001);
     }
   }) : null;
-  const resetMotionHistory = () => { camHist[0].hasPrev = false; camHist[1].hasPrev = false; desktopHist.hasPrev = false; hasMotionDiagHist = false; };
   const unsubXRStart = APP.on ? APP.on('xr:start', () => { resetMotionHistory(); syncFloorVisibility(1.0); updateRealismButtonUI(); logDiag('xr_start'); }) : null;
   const unsubXREnd = APP.on ? APP.on('xr:end', () => { resetMotionHistory(); syncFloorVisibility(1.0); updateRealismButtonUI(); logDiag('xr_end'); }) : null;
 
